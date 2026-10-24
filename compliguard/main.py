@@ -21,6 +21,7 @@ from .ingest import (
     load_resource_map,
 )
 
+from .rule import evaluate
 
 ROOT = Path(__file__).resolve().parent      # compliguard/
 
@@ -51,7 +52,10 @@ def main(argv: list[str] | None = None) -> int:     # we will set the output to 
     print(f"Sessions: {len({event['record']['session_id'] for event in events})}")
     print(f"Declared resources: {len(resource_map['resources'])}")
 
-    # Next step: pass the loaded inputs to rule.py, then reporter.py.
+    findings = evaluate(events, resource_map)
+    print(f"Findings for review: {len(findings)}")
+
+    # Next step: pass the findings to reporter.print_report(findings).
     return 0
 
 
