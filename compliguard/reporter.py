@@ -1,7 +1,20 @@
-"""Present findings using the FINDING_KEYS contract supplied by rule.py."""
+# Display findings for the reviewer
 
+# 1. Receive findings from main
+# 2. Use print_report(findings) to show the number of findings
+# 3. Show each event reference, tool, path, result, and reason
+# 4. Suggest a next step, such as reviewing the path and task authorization
+# 5. Say when no events matched the implemented rules
+
+# Do not print sensitive file contents or raw log payloads.
+# Findings require review; they do not prove a compliance violation.
+
+import csv
+from pathlib import Path
 import sys
 from typing import TextIO
+
+from .rule import FINDING_KEYS
 
 
 NEXT_STEPS = {
@@ -20,9 +33,8 @@ def _display(value: object) -> str:
 
 
 def print_report(findings: list[dict], *, stream: TextIO | None = None) -> None:
-    """Print findings in input order, without raw records or file contents.
+    """Print findings in rule order without raw records or file contents.
 
-    Accepts the FINDING_KEYS contract from rule.py; keeps its review ordering.
     An empty list means no implemented rules matched, not proof of compliance.
     """
     if stream is None:
@@ -38,7 +50,8 @@ def print_report(findings: list[dict], *, stream: TextIO | None = None) -> None:
         print(file=stream)
         print(f"{number}. [{_display(finding['rule_id'])}] {_display(finding['reason'])}", file=stream)
         print(f"   Severity: {_display(finding['severity'])}", file=stream)
-        print(f"   Outcome: {_display(finding['outcome'])}", file=stream)
+        print(f"   Logged outcome: {_display(finding['outcome'])}", file=stream)
+        print(f"   Approval status: {_display(finding['approval_status'])}", file=stream)
         print(f"   Timestamp: {_display(finding['timestamp'])}", file=stream)
         print(f"   Evidence: {_display(finding['source_file'])}, line {_display(finding['line'])}", file=stream)
         print(f"   Event: {_display(finding['session_id'])} / seq {_display(finding['seq'])}", file=stream)
@@ -49,3 +62,27 @@ def print_report(findings: list[dict], *, stream: TextIO | None = None) -> None:
         print(f"   Tags: {tags}", file=stream)
         action = NEXT_STEPS.get(finding['rule_id'], "Review the resource scope and task authorization.")
         print(f"   Next step: {_display(action)}", file=stream)
+
+
+def _csv_cell(value: object) -> str:
+    """Escape controls and prevent spreadsheet programs from running formulas."""
+    text = str(value)
+    displayed = _display(text)
+    if text.lstrip().startswith(("=", "+", "-", "@")):
+        displayed = "'" + displayed
+    return displayed
+
+
+def write_csv(findings: list[dict], output_path: str | Path) -> None:
+    """Write review fields to a new CSV file without overwriting existing files."""
+    columns = list(FINDING_KEYS) + ["next_step"]
+    with open(output_path, "x", encoding="utf-8", newline="") as output:
+        writer = csv.DictWriter(output, fieldnames=columns)
+        writer.writeheader()
+        for finding in findings:
+            row = {key: finding[key] for key in FINDING_KEYS}
+            row["tags"] = ";".join(finding["tags"])
+            row["next_step"] = NEXT_STEPS.get(
+                finding["rule_id"], "Review the resource scope and task authorization."
+            )
+            writer.writerow({key: _csv_cell(value) for key, value in row.items()})

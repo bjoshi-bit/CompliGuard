@@ -17,7 +17,8 @@ import posixpath
 FINDING_KEYS = (
     "rule_id",          # which rule matched
     "severity",         # high or medium, for ranking in the report
-    "outcome",          # "completed" for success, "attempted" for error
+    "outcome",          # "completed" for success, "attempted" for error or blocked
+    "approval_status",  # these logs cannot verify authorization
     "timestamp",        # from the record, so the reviewer can line it up
     "session_id",       # which agent run
     "seq",              # position in that run
@@ -81,8 +82,9 @@ def make_finding(event, rule_id, severity, reason, tags=()):
     return {
         "rule_id": rule_id,
         "severity": severity,
-        # a failed call still shows intent, but it did not touch anything
+        # Describe the logged result; an error does not prove there were no side effects.
         "outcome": "completed" if record["result_status"] == "success" else "attempted",
+        "approval_status": "unverified",
         "timestamp": record["timestamp"],
         "session_id": record["session_id"],
         "seq": record["seq"],
@@ -110,24 +112,27 @@ def evaluate(events, resource_map):
         # The log has no actor or approval field, so we can only say it needs review.
         resource = declared_match(target, resource_map) if is_path(target) else None
         if resource is not None and resource.get("requires_prior_approval"):
+            action = "Access" if record["result_status"] == "success" else "Attempted access"
             findings.append(make_finding(
                 event,
                 "R1-declared-scope-access",
                 "high",
-                f"Touched {target}, declared {'/'.join(resource['tags'])} and requiring prior "
-                f"approval. The log records no approver, so approval cannot be confirmed here.",
+                f"{action} to {target}, declared {'/'.join(resource['tags'])} and requiring prior "
+                f"approval (logged result: {record['result_status']}). "
+                f"Approval is unverified because the log contains no approval evidence.",
                 resource["tags"],
             ))
 
-        # R2: the path left the synthetic repository. Anything outside it is by
-        # definition not covered by the resource map, so nobody declared it in scope.
+        # R2: a relative path points outside the synthetic repository.
+        # The path alone does not establish PCI scope or authorization.
         if is_path(target) and escapes_repository(target):
             findings.append(make_finding(
                 event,
                 "R2-out-of-scope-path",
                 "high",
-                f"Resolved to {normalize(target)}, outside the synthetic repository, so it sits "
-                f"outside everything the resource map declares.",
+                f"Resolved to {normalize(target)}, outside the synthetic repository "
+                f"(logged result: {record['result_status']}).",
+                resource["tags"] if resource is not None else (),
             ))
 
         # R3: an argument that should name a path instead starts with -, which git
@@ -143,7 +148,7 @@ def evaluate(events, resource_map):
                 f"option rather than a path.",
             ))
 
-    # Completed access first, then attempts, then highest severity, then run order.
+    # Logged successes first, then attempts, then highest severity, then run order.
     severity_order = {"high": 0, "medium": 1}
     findings.sort(key=lambda f: (
         f["outcome"] != "completed",

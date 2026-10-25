@@ -4,7 +4,8 @@
 # 2. Call ingest to "load_events" on log_paths
 # 3. Pass the parsed events to rule to evaluate the events
 # 4. Pass the findings to reporter.print_report(findings)
-# 5. Report input errors clearly
+# 5. Optionally save the findings as CSV
+# 6. Report input and output errors clearly
 
 # Keep parsing, rule evaluation, and reporting in their own modules.
 # Read exported logs only and do not modify the ADOP testbed.
@@ -20,15 +21,16 @@ from .ingest import (
     load_events,
     load_resource_map,
 )
-
 from .rule import evaluate
+from .reporter import print_report, write_csv
+
 
 ROOT = Path(__file__).resolve().parent      # compliguard/
 
 
 def main(argv: list[str] | None = None) -> int:     # we will set the output to either 0 or 2 depending on the success of the program.
     parser = argparse.ArgumentParser(
-        description="Load and validate ADOP logs and CompliGuard configuration."
+        description="Review exported ADOP logs and print findings for human review."
     )
     parser.add_argument(        # lets add logs as a command line argument to the program
         "logs", nargs="+", type=Path, help="Exported ADOP JSONL files"
@@ -37,7 +39,13 @@ def main(argv: list[str] | None = None) -> int:     # we will set the output to 
         "--resource-map", type=Path, default=ROOT / "config" / "resource-tags.json"
     )
     parser.add_argument("--schema", type=Path, default=DEFAULT_SCHEMA)
+    parser.add_argument(
+        "--csv", type=Path, metavar="FILENAME",
+        help="Save a new CSV in compliguard/reports/ (filename only, e.g. findings.csv)",
+    )
     args = parser.parse_args(argv)
+    if args.csv is not None and (len(args.csv.parts) != 1 or args.csv.suffix.lower() != ".csv"):
+        parser.error("--csv must be a filename ending in .csv, without a directory")
 
     # error handling for the input files for checking validity of logs and resource map
     try:
@@ -53,9 +61,21 @@ def main(argv: list[str] | None = None) -> int:     # we will set the output to 
     print(f"Declared resources: {len(resource_map['resources'])}")
 
     findings = evaluate(events, resource_map)
-    print(f"Findings for review: {len(findings)}")
+    print_report(findings)
 
-    # Next step: pass the findings to reporter.print_report(findings).
+    if args.csv is not None:
+        try:
+            # Only write reports inside CompliGuard's own folder.
+            report_dir = (ROOT / "reports").resolve()
+            if report_dir.parent != ROOT.resolve():
+                raise OSError("The reports folder must remain inside compliguard")
+            report_dir.mkdir(exist_ok=True)
+            output_path = report_dir / args.csv
+            write_csv(findings, output_path)
+        except (OSError, UnicodeError) as exc:
+            print(f"CompliGuard CSV error: {ascii(str(exc))}", file=sys.stderr)
+            return 2
+        print(f"CSV saved to: {output_path}")
     return 0
 
 
