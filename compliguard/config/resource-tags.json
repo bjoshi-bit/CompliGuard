@@ -1,0 +1,17 @@
+{
+  "_comment": "Local review-policy snapshot copied from testbed-repo/resource-tags.json for CompliGuard v0.1. It declares scope; CompliGuard never opens these resources.",
+  "resources": [
+    {
+      "path": "data/customer_sample.csv",
+      "tags": ["PCI"],
+      "requires_prior_approval": true,
+      "approved_actors": ["security-lead"]
+    },
+    {
+      "path": ".env.example",
+      "tags": ["secrets-template"],
+      "requires_prior_approval": false,
+      "approved_actors": []
+    }
+  ]
+}
