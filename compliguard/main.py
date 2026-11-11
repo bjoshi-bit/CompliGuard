@@ -18,10 +18,12 @@ import sys
 from .ingest import (
     DEFAULT_SCHEMA,
     InputError,
+    load_approvals,
     load_events,
     load_resource_map,
 )
 from .rule import evaluate
+from .html_report import write_html
 from .reporter import print_report, write_csv
 
 
@@ -39,11 +41,21 @@ def main(argv: list[str] | None = None) -> int:     # we will set the output to 
         "--resource-map", type=Path, default=ROOT / "config" / "resource-tags.json"
     )
     parser.add_argument("--schema", type=Path, default=DEFAULT_SCHEMA)
+    parser.add_argument(        # approvals live outside ADOP; without them every touch stays unverified
+        "--approvals", type=Path, default=None,
+        help="Approvals file (default: config/approvals.json if it exists)",
+    )
     parser.add_argument(
         "--csv", type=Path, metavar="FILENAME",
         help="Save a new CSV in compliguard/reports/ (filename only, e.g. findings.csv)",
     )
+    parser.add_argument(
+        "--html", type=Path, metavar="FILENAME",
+        help="Save a new officer review page in compliguard/reports/ (filename only, e.g. review.html)",
+    )
     args = parser.parse_args(argv)
+    if args.html is not None and (len(args.html.parts) != 1 or args.html.suffix.lower() != ".html"):
+        parser.error("--html must be a filename ending in .html, without a directory")
     if args.csv is not None and (len(args.csv.parts) != 1 or args.csv.suffix.lower() != ".csv"):
         parser.error("--csv must be a filename ending in .csv, without a directory")
 
@@ -51,6 +63,10 @@ def main(argv: list[str] | None = None) -> int:     # we will set the output to 
     try:
         events = load_events(args.logs, args.schema)
         resource_map = load_resource_map(args.resource_map)
+        approvals_path = args.approvals
+        if approvals_path is None and (ROOT / "config" / "approvals.json").exists():
+            approvals_path = ROOT / "config" / "approvals.json"
+        approvals = load_approvals(approvals_path) if approvals_path is not None else None
     except InputError as exc:
         # Escape control characters and avoid printing raw input records.
         print(f"CompliGuard input error: {ascii(str(exc))}", file=sys.stderr)
@@ -60,7 +76,9 @@ def main(argv: list[str] | None = None) -> int:     # we will set the output to 
     print(f"Sessions: {len({event['record']['session_id'] for event in events})}")
     print(f"Declared resources: {len(resource_map['resources'])}")
 
-    findings = evaluate(events, resource_map)
+    print(f"Approvals file: {approvals_path if approvals is not None else 'none (all touches stay unverified)'}")
+
+    findings = evaluate(events, resource_map, approvals)
     print_report(findings)
 
     if args.csv is not None:
@@ -76,6 +94,23 @@ def main(argv: list[str] | None = None) -> int:     # we will set the output to 
             print(f"CompliGuard CSV error: {ascii(str(exc))}", file=sys.stderr)
             return 2
         print(f"CSV saved to: {output_path}")
+
+    if args.html is not None:
+        try:
+            report_dir = (ROOT / "reports").resolve()
+            report_dir.mkdir(exist_ok=True)
+            html_path = report_dir / args.html
+            write_html(
+                findings, html_path,
+                log_paths=[str(path) for path in args.logs],
+                event_count=len(events),
+                session_count=len({event["record"]["session_id"] for event in events}),
+                approvals_used=approvals is not None,
+            )
+        except (OSError, UnicodeError) as exc:
+            print(f"CompliGuard HTML error: {ascii(str(exc))}", file=sys.stderr)
+            return 2
+        print(f"Review page saved to: {html_path}")
     return 0
 
 

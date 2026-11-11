@@ -113,3 +113,24 @@ def load_resource_map(file_path):
             raise InputError(f"{location}: requires_prior_approval must be true or false")
 
     return resource_map
+
+
+def load_approvals(file_path):
+    # read the approvals file, which lives outside ADOP, and check the structure
+    data = read_json_file(file_path)
+    approvals = data.get("approvals")
+
+    if not isinstance(approvals, list):
+        raise InputError(f"{file_path}: approvals must be a list")
+
+    # Each approval ties one task to one resource, with a named approver and a reference.
+    for number, approval in enumerate(approvals, start=1):
+        location = f"{file_path}, approval {number}"
+        if not isinstance(approval, dict):
+            raise InputError(f"{location}: expected a JSON object")
+        for field in ("task_id", "path", "approved_by", "reference"):
+            value = approval.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise InputError(f"{location}: {field} must be a nonempty string")
+
+    return data
