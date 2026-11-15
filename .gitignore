@@ -14,3 +14,5 @@ corpus/interactive-session-*/
 # testbed-repo's plain files instead, and seed_testbed_repo.py rebuilds the
 # nested history from them automatically on first use.
 testbed-repo/.git/
+
+.venv/
