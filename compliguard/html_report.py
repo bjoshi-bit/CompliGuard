@@ -38,6 +38,7 @@ h2{font:600 22px/1.2 "Source Serif 4",Georgia,serif;margin:36px 0 12px}
 .pill.unapproved{background:var(--redbg);color:var(--red)}
 .pill.unverified{background:var(--amberbg);color:var(--amber)}
 .pill.approved{background:var(--tealbg);color:var(--teal)}
+.pill.sev{background:var(--bg);color:var(--ink);border:1px solid var(--line)}
 .res{font:600 17px "IBM Plex Mono",Consolas,monospace}
 dl{display:grid;grid-template-columns:150px 1fr;gap:4px 14px;margin:12px 0;color:var(--body);font-size:15px}
 dt{color:var(--muted)}dd{margin:0;word-break:break-word}
@@ -123,6 +124,7 @@ def _card(finding, needs_decision):
     return (
         f'<div class="card{" needs" if needs_decision else ""}"{attrs}>'
         f'<div class="top"><span class="pill {_e(status)}">{_e(status)}</span>'
+        f'<span class="pill sev">{_e(finding.get("severity", "unscored"))} risk</span>'
         f'<span class="res">{_e(finding["path"])}</span></div>'
         f'<p class="why">{_e(finding["reason"])}</p>'
         '<dl>'
