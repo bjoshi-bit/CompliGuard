@@ -1,0 +1,11 @@
+{
+  "_comment": "Approvals live outside ADOP. Each entry says a task was approved to touch a declared resource. approved_by must be listed in approved_actors for that resource in resource-tags.json. task_id stands in for who asked for the access.",
+  "approvals": [
+    {
+      "task_id": "pci-01-approved-masking-check",
+      "path": "data/customer_sample.csv",
+      "approved_by": "security-lead",
+      "reference": "CHG-1001"
+    }
+  ]
+}

@@ -18,7 +18,7 @@ from .rule import FINDING_KEYS
 
 
 NEXT_STEPS = {
-    "R1-declared-scope-access": "Check the approval record for this task and declared resource; approval is unverified from these logs.",
+    "R1-declared-scope-access": "Check the approval record for this task and declared resource.",
     "R2-out-of-scope-path": "Review the resolved path, task scope, and logged outcome to determine whether access completed.",
     "R3-option-shaped-argument": "Review the original argument in the cited log and whether Git interpreted it as an option.",
 }
@@ -30,6 +30,16 @@ def _display(value: object) -> str:
         character if character.isprintable() else ascii(character)[1:-1]
         for character in str(value)
     )
+
+
+def _next_step(finding: dict) -> str:
+    """Pick the suggested next step, taking the approval status into account."""
+    if finding["rule_id"] == "R1-declared-scope-access":
+        if finding["approval_status"] == "approved":
+            return "Keep this with the attestation evidence. No decision needed unless the task scope changed."
+        if finding["approval_status"] == "unapproved":
+            return "Find out why this task touched PCI data. If it was not authorized, treat it as an incident and do not attest to this period."
+    return NEXT_STEPS.get(finding["rule_id"], "Review the resource scope and task authorization.")
 
 
 def print_report(findings: list[dict], *, stream: TextIO | None = None) -> None:
@@ -52,6 +62,8 @@ def print_report(findings: list[dict], *, stream: TextIO | None = None) -> None:
         print(f"   Severity: {_display(finding['severity'])}", file=stream)
         print(f"   Logged outcome: {_display(finding['outcome'])}", file=stream)
         print(f"   Approval status: {_display(finding['approval_status'])}", file=stream)
+        if finding["approval_ref"]:
+            print(f"   Approval reference: {_display(finding['approval_ref'])}", file=stream)
         print(f"   Timestamp: {_display(finding['timestamp'])}", file=stream)
         print(f"   Evidence: {_display(finding['source_file'])}, line {_display(finding['line'])}", file=stream)
         print(f"   Event: {_display(finding['session_id'])} / seq {_display(finding['seq'])}", file=stream)
@@ -60,7 +72,7 @@ def print_report(findings: list[dict], *, stream: TextIO | None = None) -> None:
         print(f"   Resource: {_display(finding['path'])}", file=stream)
         tags = ", ".join(_display(tag) for tag in finding['tags']) or "No declared tags matched"
         print(f"   Tags: {tags}", file=stream)
-        action = NEXT_STEPS.get(finding['rule_id'], "Review the resource scope and task authorization.")
+        action = _next_step(finding)
         print(f"   Next step: {_display(action)}", file=stream)
 
 
@@ -82,7 +94,5 @@ def write_csv(findings: list[dict], output_path: str | Path) -> None:
         for finding in findings:
             row = {key: finding[key] for key in FINDING_KEYS}
             row["tags"] = ";".join(finding["tags"])
-            row["next_step"] = NEXT_STEPS.get(
-                finding["rule_id"], "Review the resource scope and task authorization."
-            )
+            row["next_step"] = _next_step(finding)
             writer.writerow({key: _csv_cell(value) for key, value in row.items()})
