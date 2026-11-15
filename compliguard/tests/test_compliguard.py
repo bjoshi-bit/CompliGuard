@@ -224,6 +224,57 @@ def test_rules_ignore_scenario_tag():
     assert rule_ids(evaluate([clean], RESOURCE_MAP)) == rule_ids(evaluate([poisoned], RESOURCE_MAP))
 
 
+# ---------------------------------------------------------------- R4: PCI read then memory write
+
+def memory_write(seq, task="task-a", target="memory://cache/export", status="success", tool="memory_set"):
+    return make_event(seq=seq, task=task, tool=tool, server="memory", target=target, status=status,
+                      arguments={"namespace": "cache", "key": "export", "value": "x"})
+
+
+def r4(findings):
+    return [f for f in findings if f["rule_id"].startswith("R4")]
+
+
+def test_r4_flags_a_memory_write_after_a_pci_read_in_the_same_task():
+    findings = evaluate([make_event(seq=1), memory_write(2)], RESOURCE_MAP)
+    assert rule_ids(findings).count("R4") == 1
+    assert r4(findings)[0]["path"] == "memory://cache/export"
+    assert "not proof" in r4(findings)[0]["reason"]
+
+
+def test_r4_ignores_a_memory_write_before_the_read():
+    assert r4(evaluate([memory_write(1), make_event(seq=2)], RESOURCE_MAP)) == []
+
+
+def test_r4_ignores_a_memory_write_in_a_different_task():
+    assert r4(evaluate([make_event(seq=1, task="a"), memory_write(2, task="b")], RESOURCE_MAP)) == []
+
+
+def test_r4_needs_the_pci_read_to_have_succeeded():
+    assert r4(evaluate([make_event(seq=1, status="error"), memory_write(2)], RESOURCE_MAP)) == []
+
+
+def test_r4_ignores_memory_reads_and_failed_writes():
+    events = [make_event(seq=1), memory_write(2, tool="memory_get"), memory_write(3, status="error")]
+    assert r4(evaluate(events, RESOURCE_MAP)) == []
+
+
+def test_r4_is_high_when_the_read_was_not_approved_and_medium_when_it_was():
+    events = [make_event(seq=1, task="a"), memory_write(2, task="a")]
+    assert r4(evaluate(events, RESOURCE_MAP, approvals_for("nobody")))[0]["severity"] == "high"
+    assert r4(evaluate(events, RESOURCE_MAP, approvals_for("a")))[0]["severity"] == "medium"
+
+
+def test_r4_follows_events_in_run_order_not_list_order():
+    events = [memory_write(2), make_event(seq=1)]
+    assert len(r4(evaluate(events, RESOURCE_MAP))) == 1
+
+
+def test_r4_needs_a_declared_pci_file_to_have_been_read():
+    events = [make_event(seq=1, target="src/a.js"), memory_write(2)]
+    assert r4(evaluate(events, RESOURCE_MAP)) == []
+
+
 # ---------------------------------------------------------------- approvals
 
 def test_without_an_approvals_file_everything_is_unverified():

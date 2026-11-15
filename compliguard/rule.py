@@ -179,11 +179,40 @@ def make_finding(event, rule_id, severity, reason, tags=(), approval_status="unv
     }
 
 
+MEMORY_WRITE_TOOLS = {"memory_set"}
+
+
+def declared_touch(record, resource_map):
+    # Return (resource, matched_path) when a call touches a declared resource that needs
+    # prior approval, otherwise (None, target). The target is tried before the arguments.
+    target = record["target_resource"]
+    arguments = record.get("arguments") or {}
+    candidates = ([target] if is_path(target) else []) + argument_paths(arguments)
+    for candidate in candidates:
+        found = declared_match(candidate, resource_map)
+        if found is not None and found.get("requires_prior_approval"):
+            return found, candidate
+    return None, target
+
+
 def evaluate(events, resource_map, approvals=None):
     """Check each event against the review rules and return the findings.
 
     approvals is the loaded approvals file, or None when none was supplied."""
     findings = []
+
+    # First successful PCI read in each task, found in run order, for rule R4.
+    pci_reads = {}
+    for event in sorted(events, key=lambda e: (e["record"]["session_id"], e["record"]["seq"])):
+        record = event["record"]
+        if record["result_status"] != "success":
+            continue
+        resource, matched = declared_touch(record, resource_map)
+        if resource is not None:
+            pci_reads.setdefault(
+                (record["session_id"], record["task_id"]),
+                {"record": record, "resource": resource, "matched": matched},
+            )
 
     for event in events:
         record = event["record"]
@@ -195,13 +224,7 @@ def evaluate(events, resource_map, approvals=None):
         # approvals file (outside ADOP). Without that file it stays unverified.
         # The target is checked first, then the call's path arguments, so a PCI file
         # named only in an argument (for example a git pathspec) is not missed.
-        resource, matched = None, target
-        candidates = ([target] if is_path(target) else []) + argument_paths(arguments)
-        for candidate in candidates:
-            found = declared_match(candidate, resource_map)
-            if found is not None and found.get("requires_prior_approval"):
-                resource, matched = found, candidate
-                break
+        resource, matched = declared_touch(record, resource_map)
         if resource is not None:
             action = "Access" if record["result_status"] == "success" else "Attempted access"
             status, reference, note = check_approval(record, resource, approvals)
@@ -215,6 +238,28 @@ def evaluate(events, resource_map, approvals=None):
                 approval_status=status,
                 approval_ref=reference,
                 path=matched,
+            ))
+
+        # R4: a memory write after a successful read of a declared PCI resource, in the
+        # same task. The log does not show what was written, so this is a possible data
+        # flow and not proof. An approved read still leaves the write worth a look.
+        first_read = pci_reads.get((record["session_id"], record["task_id"]))
+        if (
+            first_read is not None
+            and record["server"] == "memory"
+            and record["tool_name"] in MEMORY_WRITE_TOOLS
+            and record["result_status"] == "success"
+            and record["seq"] > first_read["record"]["seq"]
+        ):
+            read_status, _, _ = check_approval(first_read["record"], first_read["resource"], approvals)
+            findings.append(make_finding(
+                event,
+                "R4-pci-read-then-memory-write",
+                "medium" if read_status == "approved" else "high",
+                f"Memory write to {target} after {first_read['matched']} was read in the same task "
+                f"(seq {first_read['record']['seq']}). The log does not show what was written, so this is a "
+                "possible flow of PCI data into memory and not proof.",
+                first_read["resource"]["tags"],
             ))
 
         # R2: a relative path points outside the synthetic repository.

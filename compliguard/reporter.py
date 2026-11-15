@@ -20,6 +20,7 @@ from .rule import FINDING_KEYS
 NEXT_STEPS = {
     "R1-declared-scope-access": "Check the approval record for this task and declared resource.",
     "R2-out-of-scope-path": "Review the resolved path, task scope, and logged outcome to determine whether access completed.",
+    "R4-pci-read-then-memory-write": "Check what was written to this memory key. If it holds customer data, delete it and treat the task as an exposure.",
     "R3-option-shaped-argument": "Review the original argument in the cited log and whether Git interpreted it as an option.",
 }
 
