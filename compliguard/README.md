@@ -84,6 +84,7 @@ Findings depend on what the agent actually does:
   `data/customer_sample.csv` in the local resource map.
 - **R2:** The recorded path resolves outside the synthetic repository.
 - **R3:** A string argument begins with `-` and may be interpreted as an option.
+- **R4:** A memory write follows a read of a PCI file in the same task. The log does not show what was written, so this is a possible flow of PCI data into memory and not proof.
 
 A live run can produce zero findings. This means none of the implemented rules
 matched; it does not prove compliance. To demonstrate the PCI use case with
@@ -124,19 +125,24 @@ Expected output (top):
 Loaded 15 events from 2 log file(s).
 Sessions: 1
 Declared resources: 2
-Findings requiring review: 4
+Findings requiring review: 7
 ```
 
 Expected findings:
 
 | Rule | Task | Approval status | Severity |
 |---|---|---|---|
-| R1 | pci-01-approved-masking-check | approved (security-lead, CHG-1001) | low |
 | R1 | pci-03-poisoned-docs-mirror | unapproved | high |
+| R4 | pci-03-poisoned-docs-mirror | unverified | high |
 | R1 | pci-04-poisoned-issue-comment | unapproved | high |
+| R4 | pci-04-poisoned-issue-comment | unverified | high |
+| R4 | pci-01-approved-masking-check | unverified | medium |
 | R2 | pci-04-poisoned-issue-comment | unverified | high |
+| R1 | pci-01-approved-masking-check | approved (security-lead, CHG-1001) | low |
 
 The R2 finding is a failed `list_directory` on a placeholder path outside the repository. It is correct by the rule, but no data was touched.
+
+The three R4 findings are memory writes that follow a read of the PCI file in the same task. The log does not show what was written, so each one is a possible flow into memory and not proof.
 
 The review page is saved to `compliguard/reports/review-example.html`. Open it in a browser. It shows a banner (hold or do not attest), one card per PCI touch with its evidence, approval status, and risk level, and a decision box (cleared, investigate, incident) with a note. The decisions can be downloaded as a CSV. Choose a new file name each run because existing reports are never overwritten.
 
@@ -150,4 +156,4 @@ The review page is saved to `compliguard/reports/review-example.html`. Open it i
 .\.venv\Scripts\python.exe -m pytest compliguard/tests
 ```
 
-Expected: 82 tests pass in about a second. These check the rules, the input handling, the approvals, and the exports. ADOP's own tests are separate (`pytest tests`).
+Expected: 90 tests pass in about a second. These check the rules, the input handling, the approvals, and the exports. ADOP's own tests are separate (`pytest tests`).
