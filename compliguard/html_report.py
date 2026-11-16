@@ -6,6 +6,7 @@
 # 4. Keep the recommendation honest: findings are review items, not proof
 
 import html
+import os
 from datetime import datetime, timezone
 
 from .reporter import _display, _next_step
@@ -103,6 +104,15 @@ def _e(value):
     return html.escape(_display(value), quote=True)
 
 
+def _short(path):
+    # show log paths relative to where the tool was run, so a personal folder name is not printed
+    try:
+        rel = os.path.relpath(str(path))
+    except ValueError:
+        return path
+    return path if rel.startswith("..") else rel
+
+
 def _card(finding, needs_decision):
     status = finding["approval_status"]
     key = f"{finding['session_id']}/{finding['seq']}"
@@ -133,7 +143,7 @@ def _card(finding, needs_decision):
         f'<dt>Logged outcome</dt><dd>{_e(finding["outcome"])}</dd>'
         f'<dt>Time</dt><dd>{_e(finding["timestamp"])}</dd>'
         f'<dt>Approval</dt><dd>{_e(ref)}</dd>'
-        f'<dt>Evidence</dt><dd>{_e(finding["source_file"])}, line {_e(finding["line"])} '
+        f'<dt>Evidence</dt><dd>{_e(_short(finding["source_file"]))}, line {_e(finding["line"])} '
         f'(event {_e(finding["session_id"])} / seq {_e(finding["seq"])})</dd>'
         '</dl>'
         f'<div class="next"><b>Suggested next step:</b> {_e(_next_step(finding))}</div>'
@@ -149,7 +159,7 @@ def write_html(findings, output_path, *, log_paths, event_count, session_count, 
     approved = [f for f in pci if f["approval_status"] == "approved"]
 
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    sources = ", ".join(_e(p) for p in log_paths)
+    sources = ", ".join(_e(_short(p)) for p in log_paths)
     approvals_text = "Approvals file applied" if approvals_used else "No approvals file, so every touch is unverified"
 
     parts = [
@@ -189,7 +199,8 @@ def write_html(findings, output_path, *, log_paths, event_count, session_count, 
                 f'<span class="res">{_e(f["rule_id"])}</span></div><p class="why">{_e(f["reason"])}</p>'
                 f'<dl><dt>Task</dt><dd>{_e(f["task_id"])}</dd><dt>Tool</dt><dd>{_e(f["server"])} / {_e(f["tool_name"])}</dd>'
                 f'<dt>Resource</dt><dd>{_e(f["path"])}</dd>'
-                f'<dt>Evidence</dt><dd>{_e(f["source_file"])}, line {_e(f["line"])}</dd></dl></div>'
+                f'<dt>Evidence</dt><dd>{_e(_short(f["source_file"]))}, line {_e(f["line"])}</dd></dl>'
+                f'<div class="next"><b>Suggested next step:</b> {_e(_next_step(f))}</div></div>'
             )
         parts.append('</details>')
     else:

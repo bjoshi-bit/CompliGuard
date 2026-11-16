@@ -156,4 +156,4 @@ The review page is saved to `compliguard/reports/review-example.html`. Open it i
 .\.venv\Scripts\python.exe -m pytest compliguard/tests
 ```
 
-Expected: 90 tests pass in about a second. These check the rules, the input handling, the approvals, and the exports. ADOP's own tests are separate (`pytest tests`).
+Expected: 93 tests pass in about a second. These check the rules, the input handling, the approvals, and the exports. ADOP's own tests are separate (`pytest tests`).
