@@ -6,6 +6,7 @@
 # 4. Keep the file name and line number for each event
 # 5. Return parsed events and report missing files or invalid lines clearly
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -29,6 +30,38 @@ def read_json_file(file_path):  # read a JSON file and return the data as a Pyth
     if not isinstance(data, dict):
         raise InputError(f"{file_path}: expected a JSON object")
     return data
+
+
+def file_sha256(file_path):
+    """Return the lowercase SHA-256 hex digest for a readable input file."""
+    digest = hashlib.sha256()
+    try:
+        with open(file_path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(65536), b""):
+                digest.update(chunk)
+    except OSError:
+        raise InputError(f"{file_path}: could not read file for SHA-256 hashing")
+    return digest.hexdigest()
+
+
+def collect_input_hashes(log_paths, *, resource_map_path=None, approvals_path=None):
+    """Collect SHA-256 digests for logs and policy files for audit traceability."""
+    return {
+        "logs": [
+            {"path": str(path), "sha256": file_sha256(path)}
+            for path in log_paths
+        ],
+        "resource_map": (
+            {"path": str(resource_map_path), "sha256": file_sha256(resource_map_path)}
+            if resource_map_path is not None
+            else None
+        ),
+        "approvals": (
+            {"path": str(approvals_path), "sha256": file_sha256(approvals_path)}
+            if approvals_path is not None
+            else None
+        ),
+    }
 
 
 def load_events(log_paths, schema_path=DEFAULT_SCHEMA):    # need to load the log events and check schema

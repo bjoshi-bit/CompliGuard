@@ -1,209 +1,881 @@
-# Build the compliance officer's review page
+# Build the compliance officer's review console
+#
+# 1. Render a self-contained HTML workbench (no internet/CDN needed, no raw file contents)
+# 2. Lead with one clear verdict, three key numbers, and plain-English cards
+# 3. Tuck dense technical evidence (full paths, rule IDs, seq numbers) into expandable details
+# 4. Persist decisions to a file-backed .decisions.json ledger via local server or explicit export
 
-# 1. Receive findings from main, plus where the logs came from
-# 2. Write one self-contained HTML file (no internet needed, no raw file contents)
-# 3. Show each PCI touch with its evidence, approval status and a decision box
-# 4. Keep the recommendation honest: findings are review items, not proof
-
-import html
 from datetime import datetime, timezone
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import html
+import json
+from pathlib import Path
+import threading
 
-from .reporter import _display, _next_step
+from .reporter import (
+    ACTIONABLE_RULES,
+    _display,
+    _next_step,
+    build_ledger,
+    finding_key,
+    load_ledger,
+    record_decision,
+    render_decisions_csv,
+    save_ledger,
+)
 
-R1 = "R1-declared-scope-access"
+
+MAX_BODY_BYTES = 64 * 1024
+
 
 CSS = """
-:root{--bg:#f6f4ee;--ink:#10243e;--muted:#5f6b7a;--body:#3c4a5c;--line:#d9d5ca;--teal:#0b6e69;
---red:#9b2c2c;--redbg:#fbeaea;--amber:#8a5a00;--amberbg:#fdf3dc;--tealbg:#e3f1ef;--card:#fff}
+:root{
+  --bg:#f6f7f9;--surface:#ffffff;--muted-bg:#f1f4f8;--ink:#112238;--muted:#5c6b7d;
+  --body:#2f3e52;--line:#e1e6ed;--teal:#0c7a6f;--teal-bg:#e7f6f4;--teal-bd:#a4dcd5;
+  --red:#b42318;--red-bg:#fef3f2;--red-bd:#fecdca;--amber:#9a5b00;--amber-bg:#fffaeb;
+  --amber-bd:#fde68a;--indigo:#3b49df;--indigo-bg:#eef2ff;--indigo-bd:#c7d2fe;
+  --shadow:0 1px 2px rgba(17,34,56,.05),0 6px 18px rgba(17,34,56,.04);
+}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "IBM Plex Sans",Arial,sans-serif}
-main{max-width:1000px;margin:0 auto;padding:40px 24px 64px}
-h1{font:600 34px/1.15 "Source Serif 4",Georgia,serif;margin:4px 0 6px}
-h2{font:600 22px/1.2 "Source Serif 4",Georgia,serif;margin:36px 0 12px}
-.eyebrow{font-size:13px;font-weight:600;letter-spacing:2px;text-transform:uppercase;color:var(--teal)}
-.sub{color:var(--muted);margin:0}
-.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:24px 0}
-.stat{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
-.stat b{display:block;font:600 30px/1.1 "Source Serif 4",Georgia,serif}
-.stat span{color:var(--muted);font-size:14px}
-.banner{border-radius:12px;padding:16px 18px;border:1px solid;font-weight:600}
-.banner small{display:block;font-weight:400;margin-top:4px}
-.banner.hold{background:var(--amberbg);border-color:#e3c27a;color:var(--amber)}
-.banner.stop{background:var(--redbg);border-color:#e2a9a9;color:var(--red)}
-.banner.ok{background:var(--tealbg);border-color:#9ccbc6;color:var(--teal)}
-.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 20px;margin:12px 0}
-.card.needs{border-left:6px solid var(--red)}
-.top{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-.pill{font-size:12px;font-weight:600;letter-spacing:1px;text-transform:uppercase;border-radius:999px;padding:3px 10px}
-.pill.unapproved{background:var(--redbg);color:var(--red)}
-.pill.unverified{background:var(--amberbg);color:var(--amber)}
-.pill.approved{background:var(--tealbg);color:var(--teal)}
-.pill.sev{background:var(--bg);color:var(--ink);border:1px solid var(--line)}
-.res{font:600 17px "IBM Plex Mono",Consolas,monospace}
-dl{display:grid;grid-template-columns:150px 1fr;gap:4px 14px;margin:12px 0;color:var(--body);font-size:15px}
-dt{color:var(--muted)}dd{margin:0;word-break:break-word}
-.why{color:var(--body);margin:8px 0}
-.next{background:var(--bg);border-radius:8px;padding:8px 12px;font-size:15px;color:var(--body)}
-.decide{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
-select,input[type=text]{font:inherit;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink)}
-input[type=text]{flex:1;min-width:220px}
-button{font:600 15px inherit;font-family:inherit;background:var(--ink);color:#fff;border:0;border-radius:8px;padding:9px 16px;cursor:pointer}
-details{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 20px;margin:12px 0}
-summary{cursor:pointer;font-weight:600}
-.limits{color:var(--muted);font-size:14px}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 "Segoe UI","IBM Plex Sans",Arial,sans-serif}
+.topbar{background:var(--ink);color:#fff;padding:12px 24px}
+.topbar-inner{max-width:980px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:10px}
+.brand-mark{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;border-radius:8px;background:var(--teal);font-weight:700;font-size:14px}
+.brand-title{font-weight:700;font-size:16px}
+.brand-sub{font-size:12px;color:#b8c4d4}
+.top-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.mode-pill{font-size:12px;font-weight:600;padding:4px 10px;border-radius:999px;background:rgba(255,255,255,.12);color:#e6edf5}
+.mode-pill.live{background:#0f5132;color:#d1fae5;border:1px solid #34d399}
+main{max-width:980px;margin:0 auto;padding:24px 20px 64px}
+h1{font:700 25px/1.25 Georgia,"Source Serif 4",serif;margin:0 0 4px}
+h2{font:700 18px/1.3 Georgia,"Source Serif 4",serif;margin:0 0 10px}
+.sub{color:var(--muted);margin:0;font-size:14px}
+.banner{border-radius:14px;padding:18px 22px;border:1px solid;display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;box-shadow:var(--shadow)}
+.banner-tag{font-size:11px;font-weight:800;letter-spacing:1.2px;text-transform:uppercase;margin-bottom:4px}
+.banner-main strong{display:block;font-size:21px;line-height:1.25}
+.banner-main small{display:block;margin-top:4px;font-size:14px;font-weight:400}
+.banner.hold{background:var(--amber-bg);border-color:var(--amber-bd);color:var(--amber)}
+.banner.stop{background:var(--red-bg);border-color:var(--red-bd);color:var(--red)}
+.banner.ok{background:var(--teal-bg);border-color:var(--teal-bd);color:var(--teal)}
+.progress-wrap{min-width:190px}
+.progress-label{font-size:12px;font-weight:700;margin-bottom:5px;display:flex;justify-content:space-between}
+.progress-track{height:8px;border-radius:999px;background:rgba(17,34,56,.12);overflow:hidden}
+.progress-fill{height:100%;background:currentColor;transition:width .2s ease}
+.warn-box{margin-top:12px;background:var(--red-bg);border:1px solid var(--red-bd);color:var(--red);border-radius:10px;padding:10px 14px;font-size:14px;font-weight:600}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:16px 0}
+.stat{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:14px 18px;box-shadow:var(--shadow)}
+.stat b{display:block;font:700 26px/1.15 Georgia,"Source Serif 4",serif}
+.stat span{color:var(--muted);font-size:13px}
+.stat.danger b{color:var(--red)}.stat.ok b{color:var(--teal)}
+.reviewer-bar{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:12px 16px;margin:14px 0;display:flex;gap:10px;align-items:center;flex-wrap:wrap;box-shadow:var(--shadow)}
+.reviewer-bar label{font-weight:600;font-size:14px}
+.reviewer-bar input{min-width:220px;flex:1;max-width:300px}
+.save-status{margin-left:auto;font-size:13px;font-weight:600;color:var(--muted)}
+.save-status.ok{color:var(--teal)}.save-status.err{color:var(--red)}
+.tabs{display:flex;gap:8px;margin:18px 0 14px;flex-wrap:wrap}
+.tab-btn{background:var(--surface);color:var(--body);border:1px solid var(--line);border-radius:999px;padding:7px 14px;font:600 13px inherit;cursor:pointer}
+.tab-btn.active{background:var(--ink);color:#fff;border-color:var(--ink)}
+.panel{display:none}.panel.active{display:block}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:18px 20px;margin:12px 0;box-shadow:var(--shadow)}
+.card.needs{border-left:5px solid var(--red)}
+.card.approved-card{border-left:5px solid var(--teal)}
+.card.other-card{border-left:5px solid var(--amber)}
+.card-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}
+.badges{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.pill{font-size:11px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;border-radius:999px;padding:3px 10px;border:1px solid transparent}
+.pill.unapproved{background:var(--red-bg);color:var(--red);border-color:var(--red-bd)}
+.pill.unverified{background:var(--amber-bg);color:var(--amber);border-color:var(--amber-bd)}
+.pill.approved{background:var(--teal-bg);color:var(--teal);border-color:var(--teal-bd)}
+.pill.risk-crit,.pill.risk-high{background:#fee4e2;color:#912018;border-color:#fecdca}
+.pill.risk-med{background:var(--amber-bg);color:var(--amber);border-color:var(--amber-bd)}
+.pill.risk-low{background:var(--teal-bg);color:var(--teal);border-color:var(--teal-bd)}
+.pill.prov{background:var(--indigo-bg);color:var(--indigo);border-color:var(--indigo-bd)}
+.pill.rule{background:var(--muted-bg);color:var(--body);border-color:var(--line)}
+.res{font:600 14px "Consolas","IBM Plex Mono",monospace;color:var(--ink);background:var(--muted-bg);padding:3px 9px;border-radius:6px}
+.card-title{font:700 17px/1.3 "Segoe UI",Arial,sans-serif;margin:10px 0 4px}
+.flow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0;font-size:13px}
+.flow-step{background:var(--indigo-bg);border:1px solid var(--indigo-bd);color:#1e1b4b;padding:4px 10px;border-radius:8px;font-weight:600}
+.flow-step.alert{background:var(--red-bg);border-color:var(--red-bd);color:var(--red)}
+.flow-arrow{color:var(--muted);font-weight:700}
+.facts{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:12px 0;padding:10px 12px;background:var(--muted-bg);border-radius:10px;font-size:13px}
+.fact-label{display:block;font-size:11px;font-weight:700;text-transform:uppercase;color:var(--muted);letter-spacing:.5px}
+.fact-val{color:var(--ink);font-weight:600;word-break:break-word}
+.tech-details{margin:8px 0 0;font-size:13px;color:var(--muted)}
+.tech-details summary{cursor:pointer;font-weight:600;color:var(--body)}
+.tech-details dl{display:grid;grid-template-columns:130px 1fr;gap:4px 12px;margin:8px 0 0;padding:8px 10px;background:#fff;border:1px solid var(--line);border-radius:8px}
+.tech-details dt{color:var(--muted);font-weight:600}.tech-details dd{margin:0;word-break:break-word;color:var(--body)}
+.decide{margin-top:14px;padding-top:12px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:8px}
+.decide-row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:9px;overflow:hidden;background:var(--muted-bg)}
+.seg button{border:0;background:transparent;color:var(--body);padding:8px 13px;font:600 13px inherit;cursor:pointer;border-right:1px solid var(--line)}
+.seg button:last-child{border-right:0}
+.seg button.active[data-choice="cleared"]{background:var(--teal);color:#fff}
+.seg button.active[data-choice="investigate"]{background:var(--amber);color:#fff}
+.seg button.active[data-choice="incident"]{background:var(--red);color:#fff}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+input[type=text]{font:inherit;font-size:14px;padding:8px 11px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink);flex:1;min-width:200px}
+.btn{font:600 13px inherit;background:var(--ink);color:#fff;border:1px solid rgba(255,255,255,.2);border-radius:8px;padding:7px 12px;cursor:pointer}
+.btn.ghost{background:rgba(255,255,255,.12);color:#fff}
+.btn.subtle{background:transparent;color:#d6e0eb;border-color:transparent;padding:7px 8px}
+.btn.secondary{background:#fff;color:var(--ink);border-color:var(--line)}
+.audit-stamp{font-size:12px;color:var(--muted)}
+.contrast-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:10px}
+.contrast-col{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:16px;box-shadow:var(--shadow)}
+.contrast-col.bad{border-top:5px solid var(--red)}
+.contrast-col.good{border-top:5px solid var(--teal)}
+.contrast-col h3{margin:0 0 8px;font-size:16px}
+.custody-table{width:100%;border-collapse:collapse;background:var(--surface);border:1px solid var(--line);border-radius:12px;overflow:hidden;font-size:13px;margin:10px 0 18px}
+.custody-table th,.custody-table td{padding:8px 12px;border-bottom:1px solid var(--line);text-align:left;word-break:break-all}
+.custody-table th{background:var(--muted-bg);color:var(--muted);font-weight:700}
+.coverage-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:10px 0 18px}
+.cov-card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:14px}
+.cov-card h3{margin:0 0 6px;font-size:15px}
+.limits{color:var(--muted);font-size:13.5px;padding-left:18px;margin:0}
 .limits li{margin:4px 0}
-@media(max-width:700px){.stats{grid-template-columns:repeat(2,1fr)}dl{grid-template-columns:1fr}}
-@media print{body{background:#fff}.decide button,.noprint{display:none}}
+@media(max-width:760px){.stats,.facts,.contrast-grid,.coverage-grid{grid-template-columns:1fr}}
+@media print{.noprint,.tabs,.top-actions{display:none!important}.panel{display:block!important}body{background:#fff}.card,.banner,.stat{box-shadow:none}}
 """
+
 
 JS = """
 (function(){
-var KEY='compliguard-decisions:'+location.pathname;
-var saved={};try{saved=JSON.parse(localStorage.getItem(KEY)||'{}')}catch(e){}
+var CFG=window.__COMPLIGUARD__||{};
+var SERVER_MODE=Boolean(CFG.serverMode);
+var ledger=CFG.ledger||{decisions:{}};
+var saved=ledger.decisions||{};
 var cards=[].slice.call(document.querySelectorAll('[data-key]'));
 var banner=document.getElementById('banner');
-function save(){try{localStorage.setItem(KEY,JSON.stringify(saved))}catch(e){}}
+var reviewerEl=document.getElementById('reviewer-input');
+var saveStatusEl=document.getElementById('save-status');
+var tabButtons=[].slice.call(document.querySelectorAll('.tab-btn'));
+var panels=[].slice.call(document.querySelectorAll('.panel'));
+
+function setStatus(msg,cls){
+  if(!saveStatusEl)return;
+  saveStatusEl.textContent=msg;
+  saveStatusEl.className='save-status '+(cls||'');
+}
+
+function defaultReviewer(){
+  var keys=Object.keys(saved);
+  for(var i=0;i<keys.length;i++){
+    if(saved[keys[i]]&&saved[keys[i]].reviewer)return saved[keys[i]].reviewer;
+  }
+  return '';
+}
+if(reviewerEl&&!reviewerEl.value){reviewerEl.value=defaultReviewer();}
+
+tabButtons.forEach(function(btn){
+  btn.addEventListener('click',function(){
+    var target=btn.getAttribute('data-tab');
+    tabButtons.forEach(function(b){b.classList.toggle('active',b===btn);});
+    panels.forEach(function(p){p.classList.toggle('active',p.id===target);});
+  });
+});
+
 function refresh(){
   var open=0,inv=0,inc=0,cleared=0;
-  cards.forEach(function(c){var d=(saved[c.dataset.key]||{}).decision||'';
-    if(!d)open++;else if(d==='investigate')inv++;else if(d==='incident')inc++;else cleared++;});
-  var cls='ok',head,sub;
-  if(!cards.length){head='No PCI touches need a decision in these logs.';
-    sub='The officer can attest for this period, subject to the limits at the bottom of this page.';}
-  else if(inc){cls='stop';head='Do not attest. '+inc+' touch(es) marked as an incident.';sub='Resolve the incident before signing.';}
-  else if(open||inv){cls='hold';head='Hold the attestation. '+(open+inv)+' of '+cards.length+' touches still need a decision.';
-    sub=open+' not reviewed, '+inv+' under investigation.';}
-  else{head='All '+cards.length+' flagged touches have been reviewed and cleared.';sub='The officer can attest for this period, subject to the limits at the bottom of this page.';}
-  banner.className='banner '+cls;banner.innerHTML='';
-  var h=document.createElement('span');h.textContent=head;var s=document.createElement('small');s.textContent=sub;
-  banner.appendChild(h);banner.appendChild(s);
+  cards.forEach(function(c){
+    var d=(saved[c.dataset.key]||{}).decision||'';
+    if(!d)open++;else if(d==='investigate')inv++;else if(d==='incident')inc++;else cleared++;
+  });
+  var cls='ok',tag='READY TO ATTEST',head,sub,reviewed=cards.length-open;
+  if(!cards.length){
+    head='No PCI touches need a decision in these logs.';
+    sub='You can attest for this review period, subject to the limits in Details & Audit Trail.';
+  }else if(inc){
+    cls='stop';tag='DO NOT ATTEST';
+    head='Do not attest — '+inc+' touch(es) marked as an incident.';
+    sub='Escalate and resolve the marked incident(s) before signing.';
+  }else if(open||inv){
+    cls='hold';tag='HOLD ATTESTATION';
+    head='Hold attestation — '+(open+inv)+' of '+cards.length+' PCI touch(es) need your decision.';
+    sub=open+' waiting for review'+(inv?', '+inv+' under investigation':'')+'.';
+  }else{
+    head='All '+cards.length+' flagged touches reviewed and cleared.';
+    sub='You can attest for this review period, subject to the limits in Details & Audit Trail.';
+  }
+  banner.className='banner '+cls;
+  banner.innerHTML='';
+  var main=document.createElement('div');main.className='banner-main';
+  var tg=document.createElement('div');tg.className='banner-tag';tg.textContent=tag;
+  var h=document.createElement('strong');h.textContent=head;
+  var s=document.createElement('small');s.textContent=sub;
+  main.appendChild(tg);main.appendChild(h);main.appendChild(s);
+  banner.appendChild(main);
+
+  if(cards.length){
+    var pct=Math.round((reviewed/cards.length)*100);
+    var pw=document.createElement('div');pw.className='progress-wrap';
+    var pl=document.createElement('div');pl.className='progress-label';
+    pl.innerHTML='<span>Reviewed</span><span>'+reviewed+' / '+cards.length+'</span>';
+    var tr=document.createElement('div');tr.className='progress-track';
+    var fl=document.createElement('div');fl.className='progress-fill';fl.style.width=pct+'%';
+    tr.appendChild(fl);pw.appendChild(pl);pw.appendChild(tr);
+    banner.appendChild(pw);
+  }
 }
+
+function syncCardUI(card){
+  var k=card.dataset.key;
+  var entry=saved[k]||{};
+  var dec=entry.decision||'';
+  var sel=card.querySelector('select');
+  var note=card.querySelector('input[type=text]');
+  var stamp=card.querySelector('.audit-stamp');
+  if(sel)sel.value=dec;
+  if(note)note.value=entry.note||'';
+  [].slice.call(card.querySelectorAll('.seg button')).forEach(function(b){
+    b.classList.toggle('active',b.getAttribute('data-choice')===dec);
+  });
+  if(stamp){
+    if(dec){
+      stamp.textContent='Saved: '+dec.toUpperCase()+' by '+(entry.reviewer||'unspecified')+' at '+(entry.decided_at||'pending');
+    }else{
+      stamp.textContent='Waiting for your decision';
+    }
+  }
+}
+
+function commitDecision(card,decision,note){
+  var key=card.dataset.key;
+  var reviewer=(reviewerEl?reviewerEl.value:'').trim();
+  if(decision&&!reviewer){
+    if(reviewerEl){reviewerEl.focus();}
+    setStatus('Enter your name or ID first to record a decision.','err');
+    syncCardUI(card);
+    return;
+  }
+  if(!SERVER_MODE){
+    if(!decision){
+      delete saved[key];
+    }else{
+      saved[key]={
+        rule_id:card.dataset.rule||'',
+        task_id:card.dataset.task||'',
+        resource:card.dataset.res||'',
+        risk_score:Number(card.dataset.score||0),
+        approval_status:card.dataset.status||'',
+        decision:decision,
+        note:note,
+        reviewer:reviewer,
+        decided_at:new Date().toISOString().replace(/\\.\\d{3}Z$/,'Z'),
+        log_sha256:card.dataset.hash||''
+      };
+    }
+    ledger.decisions=saved;
+    ledger.updated_at=new Date().toISOString().replace(/\\.\\d{3}Z$/,'Z');
+    setStatus('Click "Export CSV" or "Save JSON" to store this sign-off file.','err');
+    syncCardUI(card);
+    refresh();
+    return;
+  }
+  setStatus('Saving...','');
+  fetch('/api/decision',{
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({key:key,decision:decision,note:note,reviewer:reviewer})
+  }).then(function(resp){
+    return resp.json().then(function(data){return {ok:resp.ok,data:data};});
+  }).then(function(res){
+    if(!res.ok){
+      setStatus(res.data.error||'Could not save decision','err');
+      syncCardUI(card);
+      return;
+    }
+    ledger=res.data.ledger;
+    saved=ledger.decisions||{};
+    setStatus('Saved to '+(CFG.decisionsLabel||'decisions.json'),'ok');
+    cards.forEach(syncCardUI);
+    refresh();
+  }).catch(function(){
+    setStatus('Local review server is not reachable.','err');
+  });
+}
+
 cards.forEach(function(c){
-  var k=c.dataset.key,sel=c.querySelector('select'),note=c.querySelector('input');
-  var s=saved[k]||{};sel.value=s.decision||'';note.value=s.note||'';
-  function upd(){saved[k]={decision:sel.value,note:note.value};save();refresh();}
-  sel.addEventListener('change',upd);note.addEventListener('input',upd);
+  var sel=c.querySelector('select'),note=c.querySelector('input[type=text]');
+  var timer=null;
+  syncCardUI(c);
+  if(sel){
+    sel.addEventListener('change',function(){commitDecision(c,sel.value,note?note.value:'');});
+  }
+  [].slice.call(c.querySelectorAll('.seg button')).forEach(function(btn){
+    btn.addEventListener('click',function(){
+      var choice=btn.getAttribute('data-choice');
+      var next=(saved[c.dataset.key]&&saved[c.dataset.key].decision===choice)?'':choice;
+      commitDecision(c,next,note?note.value:'');
+    });
+  });
+  if(note){
+    note.addEventListener('input',function(){
+      var dec=sel?sel.value:'';
+      if(!dec)return;
+      clearTimeout(timer);
+      timer=setTimeout(function(){commitDecision(c,dec,note.value);},400);
+    });
+  }
 });
-document.getElementById('dl').addEventListener('click',function(){
-  var rows=[['event','task','resource','approval_status','decision','note']];
-  cards.forEach(function(c){var s=saved[c.dataset.key]||{};
-    rows.push([c.dataset.key,c.dataset.task,c.dataset.res,c.dataset.status,s.decision||'not reviewed',s.note||'']);});
-  var csv=rows.map(function(r){return r.map(function(v){v=String(v);
-    if(/^[=+\\-@]/.test(v.trim()))v="'"+v;return '"'+v.replace(/"/g,'""')+'"'}).join(',')}).join('\\n');
-  var a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));
-  a.download='officer-decisions.csv';a.click();
-});
+
+var csvBtn=document.getElementById('dl');
+if(csvBtn){
+  csvBtn.addEventListener('click',function(){
+    if(SERVER_MODE){window.location='/api/export.csv';return;}
+    var rows=[['event','rule_id','risk_score','task','resource','approval_status','decision','note','reviewer','decided_at','log_sha256']];
+    cards.forEach(function(c){
+      var s=saved[c.dataset.key]||{};
+      rows.push([
+        c.dataset.key,c.dataset.rule||'',c.dataset.score||'',c.dataset.task,c.dataset.res,
+        c.dataset.status,s.decision||'not reviewed',s.note||'',s.reviewer||'',s.decided_at||'',c.dataset.hash||''
+      ]);
+    });
+    var csv=rows.map(function(r){return r.map(function(v){v=String(v);
+      if(/^[=+\\-@]/.test(v.trim()))v="'"+v;return '"'+v.replace(/"/g,'""')+'"'}).join(',')}).join('\\n');
+    var a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));
+    a.download='officer-decisions.csv';a.click();
+  });
+}
+
+var jsonBtn=document.getElementById('save-json');
+if(jsonBtn){
+  jsonBtn.addEventListener('click',function(){
+    var blob=new Blob([JSON.stringify(ledger,null,2)+'\\n'],{type:'application/json'});
+    var a=document.createElement('a');a.href=URL.createObjectURL(blob);
+    a.download=(CFG.decisionsLabel||'compliguard-review.decisions.json');a.click();
+    setStatus('Saved decision ledger file.','ok');
+  });
+}
+
+var loadInput=document.getElementById('load-json-input');
+if(loadInput){
+  loadInput.addEventListener('change',function(ev){
+    var f=ev.target.files&&ev.target.files[0];
+    if(!f)return;
+    var reader=new FileReader();
+    reader.onload=function(){
+      try{
+        var parsed=JSON.parse(reader.result);
+        if(!parsed||typeof parsed.decisions!=='object')throw new Error('bad');
+        saved=parsed.decisions;ledger.decisions=saved;
+        if(reviewerEl&&!reviewerEl.value)reviewerEl.value=defaultReviewer();
+        cards.forEach(syncCardUI);refresh();
+        setStatus('Loaded '+f.name,'ok');
+      }catch(e){setStatus('Invalid .decisions.json file','err');}
+    };
+    reader.readAsText(f);
+  });
+}
+
+var printBtn=document.getElementById('print-btn');
+if(printBtn){printBtn.addEventListener('click',function(){window.print();});}
+
 refresh();
 })();
 """
 
 
 def _e(value):
-    # escape for HTML after removing control characters, so log text cannot inject markup
+    # Escape for HTML after removing control characters so log text cannot inject markup.
     return html.escape(_display(value), quote=True)
 
 
-def _card(finding, needs_decision):
+def _risk_pill_class(score: int) -> str:
+    if score >= 85:
+        return "risk-crit"
+    if score >= 65:
+        return "risk-high"
+    if score >= 35:
+        return "risk-med"
+    return "risk-low"
+
+
+def _provenance_badge(flag: str) -> str:
+    if flag == "post_untrusted_fetch":
+        return '<span class="pill prov">After untrusted fetch</span>'
+    if flag == "post_fetch_attempt":
+        return '<span class="pill prov">After fetch attempt</span>'
+    if flag == "post_tainted_memory":
+        return '<span class="pill prov">After tainted memory</span>'
+    return ""
+
+
+def _plain_headline(finding: dict) -> str:
     status = finding["approval_status"]
-    key = f"{finding['session_id']}/{finding['seq']}"
+    tool = finding["tool_name"]
+    verb = "Attempted to access" if finding["outcome"] == "attempted" else "Read"
+    if finding["rule_id"] == "R4-post-read-data-copy":
+        verb = "Copied PCI data via"
+    if status == "approved":
+        return f"Authorized {tool} on regulated file"
+    if finding.get("provenance_flag") == "post_untrusted_fetch":
+        return f"{verb} PCI file right after fetching external page"
+    if finding.get("provenance_flag") == "post_fetch_attempt":
+        return f"{verb} PCI file after external URL fetch attempt"
+    if status == "unverified":
+        return f"{verb} PCI file (no approvals file loaded)"
+    return f"Unapproved {tool} on regulated file"
+
+
+def _short_reason(finding: dict) -> str:
+    if finding["approval_status"] == "approved":
+        return f"Matched ticket: {finding['approval_ref']}"
+    if finding["approval_status"] == "unverified":
+        return "No approvals file was provided"
+    if "not an approved actor" in finding.get("reason", ""):
+        return "Approval actor is not authorized for this resource"
+    return "No approval ticket on file for this task"
+
+
+def _card(finding, needs_decision, *, log_hashes=None, contrast_mode=False):
+    status = finding["approval_status"]
+    key = finding_key(finding)
+    score = int(finding.get("risk_score", 0))
+    prov_flag = finding.get("provenance_flag", "direct_task")
+    prov_ref = finding.get("provenance_ref", "")
+    log_sha = (log_hashes or {}).get(finding["source_file"], "")
+
     attrs = ""
-    if needs_decision:
-        attrs = (f' data-key="{_e(key)}" data-task="{_e(finding["task_id"])}"'
-                 f' data-res="{_e(finding["path"])}" data-status="{_e(status)}"')
+    if needs_decision and not contrast_mode:
+        # Keep data-key strictly on the decision list cards so unique event selection stays unambiguous.
+        attrs = (
+            f' data-key="{_e(key)}" data-task="{_e(finding["task_id"])}"'
+            f' data-res="{_e(finding["path"])}" data-status="{_e(status)}"'
+            f' data-rule="{_e(finding["rule_id"])}" data-score="{score}"'
+            f' data-hash="{_e(log_sha)}"'
+        )
+
     ref = finding["approval_ref"] or "None on file"
+    flow_html = ""
+    if prov_ref:
+        flow_html = (
+            '<div class="flow">'
+            f'<span class="flow-step">1. {_e(prov_ref)}</span>'
+            '<span class="flow-arrow">&rarr;</span>'
+            f'<span class="flow-step alert">2. seq {_e(finding["seq"])} {_e(finding["tool_name"])} ({_e(finding["path"])})</span>'
+            '</div>'
+        )
+
     decide = ""
-    if needs_decision:
+    if needs_decision and not contrast_mode:
         decide = (
             '<div class="decide">'
-            '<select aria-label="Decision"><option value="">Choose a decision</option>'
+            '<div class="decide-row">'
+            '<div class="seg" role="group" aria-label="Quick decision">'
+            '<button type="button" data-choice="cleared">Clear (Authorized)</button>'
+            '<button type="button" data-choice="investigate">Investigate</button>'
+            '<button type="button" data-choice="incident">Mark Incident</button>'
+            '</div>'
+            '<select class="sr-only" aria-label="Decision"><option value="">Choose a decision</option>'
             '<option value="cleared">Cleared: expected and authorized</option>'
             '<option value="investigate">Investigate further</option>'
             '<option value="incident">Treat as an incident</option></select>'
-            '<input type="text" placeholder="Note for the evidence file" aria-label="Note"></div>'
+            '<input type="text" placeholder="Optional note (e.g. ticket ref or escalation)" aria-label="Note">'
+            '</div>'
+            '<div class="audit-stamp">Waiting for your decision</div>'
+            '</div>'
         )
+
+    card_cls = "card needs" if needs_decision else "card approved-card"
     return (
-        f'<div class="card{" needs" if needs_decision else ""}"{attrs}>'
-        f'<div class="top"><span class="pill {_e(status)}">{_e(status)}</span>'
-        f'<span class="pill sev">{_e(finding.get("severity", "unscored"))} risk</span>'
-        f'<span class="res">{_e(finding["path"])}</span></div>'
-        f'<p class="why">{_e(finding["reason"])}</p>'
+        f'<div class="{card_cls}"{attrs}>'
+        '<div class="card-head">'
+        '<div class="badges">'
+        f'<span class="pill {_e(status)}">{_e(status)}</span>'
+        f'<span class="pill {_risk_pill_class(score)}">Risk {score}/100</span>'
+        f'{_provenance_badge(prov_flag)}'
+        '</div>'
+        f'<span class="res">{_e(finding["path"])}</span>'
+        '</div>'
+        f'<div class="card-title">{_e(_plain_headline(finding))}</div>'
+        f'{flow_html}'
+        '<div class="facts">'
+        f'<div><span class="fact-label">Task</span><span class="fact-val">{_e(finding["task_id"])}</span></div>'
+        f'<div><span class="fact-label">Tool &amp; Outcome</span><span class="fact-val">{_e(finding["server"])} / {_e(finding["tool_name"])} ({_e(finding["outcome"])})</span></div>'
+        f'<div><span class="fact-label">Approval Check</span><span class="fact-val">{_e(_short_reason(finding))}</span></div>'
+        '</div>'
+        '<details class="tech-details">'
+        '<summary>Technical evidence &amp; recommended next step</summary>'
         '<dl>'
-        f'<dt>Task</dt><dd>{_e(finding["task_id"])}</dd>'
-        f'<dt>Tool</dt><dd>{_e(finding["server"])} / {_e(finding["tool_name"])}</dd>'
-        f'<dt>Logged outcome</dt><dd>{_e(finding["outcome"])}</dd>'
-        f'<dt>Time</dt><dd>{_e(finding["timestamp"])}</dd>'
-        f'<dt>Approval</dt><dd>{_e(ref)}</dd>'
-        f'<dt>Evidence</dt><dd>{_e(finding["source_file"])}, line {_e(finding["line"])} '
-        f'(event {_e(finding["session_id"])} / seq {_e(finding["seq"])})</dd>'
-        '</dl>'
-        f'<div class="next"><b>Suggested next step:</b> {_e(_next_step(finding))}</div>'
+        f'<dt>Rule</dt><dd>{_e(finding["rule_id"])}</dd>'
+        f'<dt>Approval Ref</dt><dd>{_e(ref)}</dd>'
+        f'<dt>Timestamp</dt><dd>{_e(finding["timestamp"])}</dd>'
+        f'<dt>Source Log</dt><dd>{_e(finding["source_file"])}, line {_e(finding["line"])} (seq {_e(finding["seq"])})</dd>'
+        f'<dt>Full Detail</dt><dd>{_e(finding["reason"])}</dd>'
+        f'<dt>Next Step</dt><dd>{_e(_next_step(finding))}</dd>'
+        '</dl></details>'
         f'{decide}</div>'
     )
 
 
-def write_html(findings, output_path, *, log_paths, event_count, session_count, approvals_used):
-    """Write the officer's review page to a new file. Never overwrites an existing file."""
-    pci = [f for f in findings if f["rule_id"] == R1]
-    others = [f for f in findings if f["rule_id"] != R1]
+def render_html(
+    findings,
+    *,
+    log_paths,
+    event_count,
+    session_count,
+    approvals_used,
+    input_hashes=None,
+    ledger=None,
+    server_mode=False,
+    decisions_label="",
+):
+    """Render the self-contained Officer Review Console HTML string."""
+    pci = [f for f in findings if f["rule_id"] in ACTIONABLE_RULES]
+    others = [f for f in findings if f["rule_id"] not in ACTIONABLE_RULES]
     needs = [f for f in pci if f["approval_status"] != "approved"]
     approved = [f for f in pci if f["approval_status"] == "approved"]
 
+    hashes = input_hashes or {
+        "logs": [{"path": p, "sha256": ""} for p in log_paths],
+        "resource_map": None,
+        "approvals": None,
+    }
+    log_hash_map = {entry["path"]: entry["sha256"] for entry in hashes.get("logs", [])}
+    active_ledger = ledger or build_ledger(findings, input_hashes=hashes)
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    sources = ", ".join(_e(p) for p in log_paths)
-    approvals_text = "Approvals file applied" if approvals_used else "No approvals file, so every touch is unverified"
+    approvals_text = "Approvals policy applied" if approvals_used else "No approvals file loaded"
+
+    peak_score = max((int(f.get("risk_score", 0)) for f in findings), default=0)
+
+    mode_badge = (
+        f'<span class="mode-pill live">Auto-saving: {_e(decisions_label or "decisions.json")}</span>'
+        if server_mode
+        else '<span class="mode-pill">Standalone Report</span>'
+    )
+
+    warnings_html = "".join(
+        f'<div class="warn-box">Integrity Warning: {_e(w)}</div>'
+        for w in active_ledger.get("integrity_warnings", [])
+    )
+
+    left_contrast = (
+        _card(needs[0], True, log_hashes=log_hash_map, contrast_mode=True)
+        if needs
+        else '<p class="sub">No unapproved PCI findings in these logs.</p>'
+    )
+    right_contrast = (
+        _card(approved[0], False, log_hashes=log_hash_map, contrast_mode=True)
+        if approved
+        else '<p class="sub">No approved PCI baseline touches recorded in these logs.</p>'
+    )
+
+    custody_rows = []
+    for entry in hashes.get("logs", []):
+        digest = entry["sha256"] or "not computed"
+        custody_rows.append(f'<tr><td>Log JSONL</td><td>{_e(entry["path"])}</td><td><code>{_e(digest)}</code></td></tr>')
+    if hashes.get("approvals"):
+        app = hashes["approvals"]
+        custody_rows.append(f'<tr><td>Approvals</td><td>{_e(app["path"])}</td><td><code>{_e(app["sha256"] or "not computed")}</code></td></tr>')
+    if hashes.get("resource_map"):
+        rm = hashes["resource_map"]
+        custody_rows.append(f'<tr><td>Resource Map</td><td>{_e(rm["path"])}</td><td><code>{_e(rm["sha256"] or "not computed")}</code></td></tr>')
+
+    config_json = json.dumps(
+        {
+            "serverMode": server_mode,
+            "decisionsLabel": decisions_label or "compliguard-review.decisions.json",
+            "ledger": active_ledger,
+        }
+    ).replace("</", "<\\/")
 
     parts = [
         '<!doctype html><html lang="en"><head><meta charset="utf-8">',
         '<meta name="viewport" content="width=device-width,initial-scale=1">',
-        '<title>CompliGuard PCI review</title>',
-        f"<style>{CSS}</style></head><body><main>",
-        '<div class="eyebrow">CompliGuard · PCI access review</div>',
-        '<h1>PCI-scoped agent activity for attestation</h1>',
-        f'<p class="sub">Generated {now} from {event_count} logged tool calls in {session_count} session(s). {_e(approvals_text)}.</p>',
-        f'<p class="sub">Logs: {sources}</p>',
-        '<div class="stats">',
-        f'<div class="stat"><b>{len(pci)}</b><span>PCI touches found</span></div>',
-        f'<div class="stat"><b>{len(approved)}</b><span>Approved</span></div>',
-        f'<div class="stat"><b>{len(needs)}</b><span>Need a decision</span></div>',
-        f'<div class="stat"><b>{len(others)}</b><span>Other flags</span></div>',
-        '</div>',
+        '<title>CompliGuard v0.8 · PCI Review</title>',
+        f'<style>{CSS}</style></head><body>',
+        '<header class="topbar"><div class="topbar-inner">',
+        '<div class="brand"><div class="brand-mark">CG</div><div>'
+        '<div class="brand-title">CompliGuard · PCI Compliance Review</div>'
+        f'<div class="brand-sub">{event_count} tool calls · {session_count} session(s) · {_e(approvals_text)} · {now}</div></div></div>',
+        f'<div class="top-actions noprint">{mode_badge}'
+        '<button id="dl" class="btn ghost" type="button">Export CSV</button>'
+        '<button id="save-json" class="btn subtle" type="button">Save JSON</button>'
+        '<button id="print-btn" class="btn subtle" type="button">Print</button></div>',
+        '</div></header>',
+        '<main>',
         '<div id="banner" class="banner hold" role="status"></div>',
-        '<h2>Touches that need a decision</h2>',
+        warnings_html,
+        '<section class="stats">',
+        f'<div class="stat {"danger" if needs else "ok"}"><b>{len(needs)}</b><span>Need your decision</span></div>',
+        f'<div class="stat ok"><b>{len(approved)}</b><span>Pre-approved (ticketed)</span></div>',
+        f'<div class="stat {"danger" if peak_score >= 65 else "ok"}"><b>{peak_score}/100</b><span>Highest risk score</span></div>',
+        '</section>',
     ]
+
     if needs:
-        parts += [_card(f, True) for f in needs]
+        load_ctrl = (
+            '<label class="btn secondary noprint" style="cursor:pointer">Load JSON'
+            '<input id="load-json-input" type="file" accept=".json" style="display:none"></label>'
+            if not server_mode
+            else ""
+        )
+        status_init = (
+            f"Ready — saving to {_e(decisions_label or 'decisions.json')}"
+            if server_mode
+            else "Enter your name, mark decisions, then click Export CSV"
+        )
+        parts.append(
+            '<div class="reviewer-bar noprint">'
+            '<label for="reviewer-input">Reviewer Name / ID:</label>'
+            '<input id="reviewer-input" type="text" placeholder="e.g. Jane Rivera (PCI Officer)">'
+            f'{load_ctrl}'
+            f'<span id="save-status" class="save-status">{status_init}</span>'
+            '</div>'
+        )
+
+    parts.extend([
+        '<nav class="tabs noprint" role="tablist">',
+        f'<button type="button" class="tab-btn active" data-tab="tab-needs">Action Needed ({len(needs)})</button>',
+        '<button type="button" class="tab-btn" data-tab="tab-contrast">Incident vs. Approved</button>',
+        f'<button type="button" class="tab-btn" data-tab="tab-approved">Approved ({len(approved)})</button>',
+        f'<button type="button" class="tab-btn" data-tab="tab-custody">Details &amp; Audit Trail ({len(others)})</button>',
+        '</nav>',
+        '<section id="tab-needs" class="panel active">',
+    ])
+
+    if needs:
+        parts.extend(_card(f, True, log_hashes=log_hash_map) for f in needs)
     else:
         parts.append('<p class="sub">None. Every PCI touch in these logs has an approval on file.</p>')
-    parts.append('<p class="noprint"><button id="dl" type="button">Download my decisions as CSV</button></p>')
+    parts.append('</section>')
 
-    parts.append(f'<h2>Approved touches</h2><details><summary>{len(approved)} touch(es) with an approval on file</summary>')
-    parts += [_card(f, False) for f in approved] or ['<p class="sub">None.</p>']
-    parts.append('</details>')
+    parts.extend([
+        '<section id="tab-contrast" class="panel">',
+        '<h2>Side-by-Side Contrast</h2>',
+        '<p class="sub">Compare an unapproved post-fetch PCI touch against an authorized ticketed check.</p>',
+        '<div class="contrast-grid">',
+        f'<div class="contrast-col bad"><h3>Unapproved Touch (Blocks Attestation)</h3>{left_contrast}</div>',
+        f'<div class="contrast-col good"><h3>Authorized Ticket (Clears Cleanly)</h3>{right_contrast}</div>',
+        '</div></section>',
+        '<section id="tab-approved" class="panel">',
+        f'<h2>Approved Touches ({len(approved)})</h2>',
+    ])
+    if approved:
+        parts.extend(_card(f, False, log_hashes=log_hash_map) for f in approved)
+    else:
+        parts.append('<p class="sub">None.</p>')
+    parts.append('</section>')
 
-    parts.append('<h2>Other flags</h2>')
+    parts.extend([
+        '<section id="tab-custody" class="panel">',
+        f'<h2>Other Path &amp; Argument Signals ({len(others)})</h2>',
+    ])
     if others:
-        parts.append(f'<details><summary>{len(others)} flag(s) about paths and arguments</summary>')
         for f in others:
+            score = int(f.get("risk_score", 0))
             parts.append(
-                f'<div class="card"><div class="top"><span class="pill unverified">{_e(f["severity"])}</span>'
-                f'<span class="res">{_e(f["rule_id"])}</span></div><p class="why">{_e(f["reason"])}</p>'
-                f'<dl><dt>Task</dt><dd>{_e(f["task_id"])}</dd><dt>Tool</dt><dd>{_e(f["server"])} / {_e(f["tool_name"])}</dd>'
-                f'<dt>Resource</dt><dd>{_e(f["path"])}</dd>'
-                f'<dt>Evidence</dt><dd>{_e(f["source_file"])}, line {_e(f["line"])}</dd></dl></div>'
+                f'<div class="card other-card"><div class="card-head"><div class="badges">'
+                f'<span class="pill {_risk_pill_class(score)}">Risk {score}/100</span>'
+                f'<span class="pill rule">{_e(f["severity"])} · {_e(f["outcome"])}</span>'
+                f'{_provenance_badge(f.get("provenance_flag", "direct_task"))}'
+                f'</div><span class="res">{_e(f["rule_id"])}</span></div>'
+                f'<div class="card-title">{_e(f["reason"])}</div>'
+                '<div class="facts">'
+                f'<div><span class="fact-label">Task</span><span class="fact-val">{_e(f["task_id"])}</span></div>'
+                f'<div><span class="fact-label">Tool</span><span class="fact-val">{_e(f["server"])} / {_e(f["tool_name"])}</span></div>'
+                f'<div><span class="fact-label">Resource</span><span class="fact-val">{_e(f["path"])}</span></div>'
+                '</div>'
+                f'<div class="sub">Evidence: {_e(f["source_file"])}, line {_e(f["line"])}</div></div>'
             )
-        parts.append('</details>')
     else:
         parts.append('<p class="sub">None.</p>')
 
-    parts.append(
-        '<h2>What this page can and cannot tell you</h2><ul class="limits">'
-        '<li>Findings are review items, not proof of a violation. An empty list means no implemented rule matched, not that the period is compliant.</li>'
-        '<li>ADOP logs do not record who acted or who approved. Approval here comes from a separate approvals file, matched by task, so it shows that a task was approved and not who ran it.</li>'
-        '<li>Anyone who can edit the approvals file can change the result, so protect it like the logs.</li>'
-        '<li>This page never shows file contents. It only reports that a declared PCI resource was touched.</li>'
-        '<li>Your decisions are saved only in this browser. Download the CSV to keep them with the attestation.</li></ul>'
-    )
-    parts.append(f"<script>{JS}</script></main></body></html>")
+    parts.extend([
+        '<h2 style="margin-top:22px">Evidence Chain of Custody (SHA-256)</h2>',
+        '<table class="custody-table"><thead><tr><th>Input</th><th>Path</th><th>SHA-256</th></tr></thead><tbody>',
+        "".join(custody_rows) or '<tr><td colspan="3">No input files recorded.</td></tr>',
+        '</tbody></table>',
+        '<h2>What We Catch, What We Miss, and What Is Next</h2>',
+        '<div class="coverage-grid">',
+        '<div class="cov-card"><h3>What We Catch</h3><ul class="limits">'
+        '<li>Declared PCI touches across paths, Git pathspecs, and multi-file args.</li>'
+        '<li>Unapproved vs ticketed (CHG-1001) access with 0–100 risk scores.</li>'
+        '<li>Whether a touch followed an untrusted external fetch in the task.</li>'
+        '</ul></div>',
+        '<div class="cov-card"><h3>What We Miss Today</h3><ul class="limits">'
+        '<li>Observe-only log analysis cannot pause an in-flight tool call.</li>'
+        '<li>Pre-export log authenticity relies on ADOP audit completeness.</li>'
+        '<li>Memory/file data copy detection (R4) and URL checks belong to Rules v0.8.</li>'
+        '</ul></div>',
+        '<div class="cov-card"><h3>What Is Next (V2)</h3><ul class="limits">'
+        '<li>A2 Mediating Gateway at Crossing C2 with fail-closed A7 approval holds.</li>'
+        '<li>Session, operation, and expiry-bound approval enforcement.</li>'
+        '<li>Shadow-to-Enforce gating validated against measurable recall/latency gates.</li>'
+        '</ul></div></div>',
+        '<h2>Scope &amp; Limits</h2><ul class="limits">',
+        '<li>Findings are review items, not proof of a violation. An empty list means no implemented rule matched, not that the period is compliant.</li>',
+        '<li>ADOP logs do not record who acted or who approved. Approval here comes from a separate approvals file, matched by task.</li>',
+        '<li>Anyone who can edit the approvals file can change the result, so protect it like the logs.</li>',
+        '<li>This page never shows file contents. It only reports that a declared PCI resource was touched.</li>',
+        '</ul></section>',
+        f'<script>window.__COMPLIGUARD__={config_json};</script>',
+        f'<script>{JS}</script></main></body></html>',
+    ])
+    return "".join(parts)
 
+
+def write_html(
+    findings,
+    output_path,
+    *,
+    log_paths,
+    event_count,
+    session_count,
+    approvals_used,
+    input_hashes=None,
+    ledger=None,
+    server_mode=False,
+    decisions_label="",
+):
+    """Write the officer's review page to a new file. Never overwrites an existing file."""
+    content = render_html(
+        findings,
+        log_paths=log_paths,
+        event_count=event_count,
+        session_count=session_count,
+        approvals_used=approvals_used,
+        input_hashes=input_hashes,
+        ledger=ledger,
+        server_mode=server_mode,
+        decisions_label=decisions_label,
+    )
     with open(output_path, "x", encoding="utf-8", newline="") as output:
-        output.write("".join(parts))
+        output.write(content)
+
+
+def create_review_server(
+    findings: list[dict],
+    *,
+    log_paths: list[str],
+    event_count: int,
+    session_count: int,
+    approvals_used: bool,
+    input_hashes: dict | None,
+    decisions_path: str | Path,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+) -> tuple[ThreadingHTTPServer, str]:
+    """Start a local HTTP review console server backed by a .decisions.json ledger."""
+    ledger_path = Path(decisions_path)
+    existing = load_ledger(ledger_path) if ledger_path.exists() else None
+    ledger = build_ledger(findings, input_hashes=input_hashes, existing=existing)
+    save_ledger(ledger, ledger_path, overwrite=ledger_path.exists())
+
+    lock = threading.Lock()
+
+    class ReviewHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _send_bytes(
+            self,
+            status: int,
+            content_type: str,
+            body: bytes,
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            if extra_headers:
+                for name, value in extra_headers.items():
+                    self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_json(self, status: int, payload: dict) -> None:
+            self._send_bytes(status, "application/json; charset=utf-8", json.dumps(payload).encode("utf-8"))
+
+        def do_GET(self) -> None:  # noqa: N802
+            route = self.path.split("?", 1)[0]
+            if route == "/":
+                with lock:
+                    html_doc = render_html(
+                        findings,
+                        log_paths=log_paths,
+                        event_count=event_count,
+                        session_count=session_count,
+                        approvals_used=approvals_used,
+                        input_hashes=input_hashes,
+                        ledger=ledger,
+                        server_mode=True,
+                        decisions_label=ledger_path.name,
+                    )
+                self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_doc.encode("utf-8"))
+                return
+
+            if route == "/api/state":
+                with lock:
+                    payload = {
+                        "decisions_file": str(ledger_path),
+                        "findings_count": len(findings),
+                        "ledger": ledger,
+                        "attestation": ledger["attestation"],
+                    }
+                self._send_json(HTTPStatus.OK, payload)
+                return
+
+            if route == "/api/export.csv":
+                with lock:
+                    csv_text = render_decisions_csv(findings, ledger)
+                self._send_bytes(
+                    HTTPStatus.OK,
+                    "text/csv; charset=utf-8",
+                    csv_text.encode("utf-8"),
+                    extra_headers={"Content-Disposition": 'attachment; filename="officer-decisions.csv"'},
+                )
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            route = self.path.split("?", 1)[0]
+            if route != "/api/decision":
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+                return
+
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length"})
+                return
+            if length <= 0 or length > MAX_BODY_BYTES:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Request body size out of bounds"})
+                return
+
+            try:
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
+                return
+            if not isinstance(body, dict):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Expected JSON object"})
+                return
+
+            with lock:
+                try:
+                    record_decision(
+                        ledger,
+                        findings,
+                        key=str(body.get("key", "")),
+                        decision=str(body.get("decision", "")),
+                        reviewer=str(body.get("reviewer", "")),
+                        note=str(body.get("note", "")),
+                    )
+                    save_ledger(ledger, ledger_path, overwrite=True)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                payload = {
+                    "saved_to": str(ledger_path),
+                    "ledger": ledger,
+                    "attestation": ledger["attestation"],
+                }
+            self._send_json(HTTPStatus.OK, payload)
+
+    server = ThreadingHTTPServer((host, port), ReviewHandler)
+    actual_host, actual_port = server.server_address[:2]
+    return server, f"http://{actual_host}:{actual_port}/"

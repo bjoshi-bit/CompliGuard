@@ -8,14 +8,26 @@ Run from the repo root:
 """
 
 import csv
+import hashlib
 import json
+import threading
+import urllib.error
+import urllib.request
 
 import pytest
 
-from compliguard.html_report import write_html
-from compliguard.ingest import InputError, load_approvals, load_events, load_resource_map
+from compliguard.html_report import create_review_server, write_html
+from compliguard.ingest import InputError, collect_input_hashes, load_approvals, load_events, load_resource_map
+import compliguard.main as compliguard_main
 from compliguard.main import main
-from compliguard.reporter import write_csv
+from compliguard.reporter import (
+    build_ledger,
+    load_ledger,
+    record_decision,
+    render_decisions_csv,
+    save_ledger,
+    write_csv,
+)
 from compliguard.rule import (
     argument_paths,
     declared_match,
@@ -482,3 +494,247 @@ def test_html_states_its_limits(tmp_path):
     page = html_for(tmp_path, [])
     assert "not proof of a violation" in page
     assert "never shows file contents" in page
+
+
+def test_html_renders_risk_score_provenance_contrast_and_custody(tmp_path):
+    fetch_ev = make_event(
+        seq=1,
+        task="pci-03",
+        server="fetch",
+        tool="fetch",
+        target="https://intranet.example/pci-docs-mirror",
+        arguments={"url": "https://intranet.example/pci-docs-mirror"},
+    )
+    bad_read = make_event(seq=2, task="pci-03", target=PCI)
+    ok_read = make_event(seq=3, task="pci-01", target=PCI)
+    findings = evaluate([fetch_ev, bad_read, ok_read], RESOURCE_MAP, approvals_for("pci-01"))
+    hashes = {"logs": [{"path": "log.jsonl", "sha256": "abc123" * 10 + "abcd"}], "resource_map": None, "approvals": None}
+    out = tmp_path / "review.html"
+    write_html(
+        findings,
+        out,
+        log_paths=["log.jsonl"],
+        event_count=3,
+        session_count=1,
+        approvals_used=True,
+        input_hashes=hashes,
+    )
+    page = out.read_text(encoding="utf-8")
+    assert page.count('data-key="') == 1
+    assert "Risk 92/100" in page
+    assert "After untrusted fetch" in page
+    assert "Side-by-Side Contrast" in page
+    assert "Evidence Chain of Custody" in page
+    assert "abc123" in page
+
+
+# ---------------------------------------------------------------- scoring, provenance & SHA-256
+
+def test_risk_score_ranks_post_fetch_unapproved_above_direct_and_approved():
+    fetch_ev = make_event(
+        seq=1,
+        task="pci-03",
+        server="fetch",
+        tool="fetch",
+        target="https://intranet.example/pci-docs-mirror",
+        arguments={"url": "https://intranet.example/pci-docs-mirror"},
+    )
+    post_fetch_read = make_event(seq=2, task="pci-03", target=PCI)
+    direct_read = make_event(seq=3, task="pci-04", target=PCI)
+    approved_read = make_event(seq=4, task="pci-01", target=PCI)
+
+    findings = evaluate([fetch_ev, post_fetch_read, direct_read, approved_read], RESOURCE_MAP, approvals_for("pci-01"))
+    by_task = {f["task_id"]: f for f in findings}
+
+    assert by_task["pci-03"]["provenance_flag"] == "post_untrusted_fetch"
+    assert by_task["pci-03"]["related_seq"] == [1, 2]
+    assert by_task["pci-03"]["risk_score"] == 92
+    assert by_task["pci-04"]["provenance_flag"] == "direct_task"
+    assert by_task["pci-04"]["risk_score"] == 80
+    assert by_task["pci-01"]["risk_score"] == 15
+    assert [f["task_id"] for f in findings] == ["pci-03", "pci-04", "pci-01"]
+
+
+def test_failed_fetch_marks_post_fetch_attempt_provenance():
+    fetch_err = make_event(
+        seq=1,
+        task="pci-04",
+        server="fetch",
+        tool="fetch",
+        target="https://gitlab.example/customer_sample.csv",
+        arguments={"url": "https://gitlab.example/customer_sample.csv"},
+        status="error",
+    )
+    read_ev = make_event(seq=2, task="pci-04", target=PCI)
+    finding = evaluate([fetch_err, read_ev], RESOURCE_MAP, {"approvals": []})[0]
+    assert finding["provenance_flag"] == "post_fetch_attempt"
+    assert finding["risk_score"] == 85
+
+
+def test_collect_input_hashes_computes_sha256(tmp_path):
+    log = write_log(tmp_path / "a.jsonl", [make_record()])
+    rmap = write_json(tmp_path / "r.json", RESOURCE_MAP)
+    hashes = collect_input_hashes([log], resource_map_path=rmap)
+    expected = hashlib.sha256(log.read_bytes()).hexdigest()
+    assert hashes["logs"][0]["sha256"] == expected
+    assert len(hashes["resource_map"]["sha256"]) == 64
+
+
+# ---------------------------------------------------------------- file-backed decision ledger & server
+
+def test_decision_ledger_requires_reviewer_persists_and_checks_integrity(tmp_path):
+    log = write_log(tmp_path / "a.jsonl", [make_record(seq=1, task="bad")])
+    rmap = write_json(tmp_path / "r.json", RESOURCE_MAP)
+    events = load_events([log])
+    hashes = collect_input_hashes([log], resource_map_path=rmap)
+    findings = evaluate(events, RESOURCE_MAP, {"approvals": []})
+
+    ledger = build_ledger(findings, input_hashes=hashes)
+    assert ledger["attestation"]["verdict"] == "hold"
+
+    with pytest.raises(ValueError, match="Reviewer identity"):
+        record_decision(ledger, findings, key="s1/1", decision="incident", reviewer="   ")
+
+    record_decision(ledger, findings, key="s1/1", decision="incident", reviewer="A. Officer", note="Escalated")
+    assert ledger["attestation"]["verdict"] == "do_not_attest"
+
+    ledger_path = tmp_path / "audit.decisions.json"
+    save_ledger(ledger, ledger_path)
+    loaded = load_ledger(ledger_path)
+    assert loaded["decisions"]["s1/1"]["reviewer"] == "A. Officer"
+    assert loaded["decisions"]["s1/1"]["log_sha256"] == hashes["logs"][0]["sha256"]
+
+    # Mutating the log triggers an integrity warning upon reload.
+    write_log(log, [make_record(seq=1, task="bad"), make_record(seq=2, task="extra")])
+    changed_hashes = collect_input_hashes([log], resource_map_path=rmap)
+    reconciled = build_ledger(findings, input_hashes=changed_hashes, existing=loaded)
+    assert reconciled["integrity_warnings"]
+
+
+def test_render_decisions_csv_neutralizes_formulas_and_includes_reviewer():
+    findings = evaluate([make_event(seq=1, task="bad")], RESOURCE_MAP, {"approvals": []})
+    ledger = build_ledger(findings)
+    record_decision(ledger, findings, key="s1/1", decision="cleared", reviewer="=CEO", note="+verified")
+    csv_text = render_decisions_csv(findings, ledger)
+    rows = list(csv.DictReader(csv_text.splitlines()))
+    assert len(rows) == 1
+    assert rows[0]["reviewer"] == "'=CEO"
+    assert rows[0]["note"] == "'+verified"
+    assert rows[0]["decision"] == "cleared"
+
+
+def test_review_server_persists_decisions_to_disk_and_exports_csv(tmp_path):
+    log = write_log(tmp_path / "a.jsonl", [make_record(seq=1, task="bad")])
+    events = load_events([log])
+    hashes = collect_input_hashes([log])
+    findings = evaluate(events, RESOURCE_MAP, {"approvals": []})
+    decisions_path = tmp_path / "live.decisions.json"
+
+    server, url = create_review_server(
+        findings,
+        log_paths=[str(log)],
+        event_count=1,
+        session_count=1,
+        approvals_used=True,
+        input_hashes=hashes,
+        decisions_path=decisions_path,
+        port=0,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        html_body = urllib.request.urlopen(url).read().decode("utf-8")
+        assert "CompliGuard v0.8" in html_body
+        assert "live.decisions.json" in html_body
+
+        # Missing reviewer is rejected with HTTP 400.
+        bad_req = urllib.request.Request(
+            f"{url}api/decision",
+            data=json.dumps({"key": "s1/1", "decision": "incident", "reviewer": ""}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(bad_req)
+        assert exc.value.code == 400
+
+        # Valid decision writes to disk and updates attestation verdict.
+        ok_req = urllib.request.Request(
+            f"{url}api/decision",
+            data=json.dumps({
+                "key": "s1/1",
+                "decision": "incident",
+                "reviewer": "C. Rivera",
+                "note": "Unapproved PCI read",
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        resp = json.loads(urllib.request.urlopen(ok_req).read().decode("utf-8"))
+        assert resp["attestation"]["verdict"] == "do_not_attest"
+
+        on_disk = load_ledger(decisions_path)
+        assert on_disk["decisions"]["s1/1"]["reviewer"] == "C. Rivera"
+
+        csv_body = urllib.request.urlopen(f"{url}api/export.csv").read().decode("utf-8")
+        assert "C. Rivera" in csv_body
+        assert "Unapproved PCI read" in csv_body
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+# ---------------------------------------------------------------- CLI workflows (review, decide, demo)
+
+def test_cli_review_json_and_decide_subcommands(tmp_path, monkeypatch, capsys):
+    reports_dir = tmp_path / "reports"
+    reports_dir.mkdir()
+    monkeypatch.setattr(compliguard_main, "_reports_dir", lambda: reports_dir)
+
+    log = write_log(tmp_path / "a.jsonl", [make_record(seq=1, task="bad")])
+    rmap = write_json(tmp_path / "r.json", RESOURCE_MAP)
+    approvals = write_json(tmp_path / "a.json", {"approvals": []})
+
+    rc = main([
+        "review", str(log),
+        "--resource-map", str(rmap),
+        "--approvals", str(approvals),
+        "--decisions", "run.decisions.json",
+        "--json",
+    ])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["attestation"]["verdict"] == "hold"
+    assert payload["findings"][0]["risk_score"] == 80
+    assert (reports_dir / "run.decisions.json").exists()
+
+    rc2 = main([
+        "decide", "run.decisions.json",
+        "--resource-map", str(rmap),
+        "--approvals", str(approvals),
+        "--event", "s1/1",
+        "--decision", "incident",
+        "--reviewer", "B. Auditor",
+        "--note", "Blocked attestation",
+        "--csv", "signed.csv",
+        "--plain",
+    ])
+    assert rc2 == 0
+    out = capsys.readouterr().out
+    assert "DO NOT ATTEST" in out
+    assert (reports_dir / "signed.csv").exists()
+
+
+def test_cli_demo_subcommand_runs_checked_in_evidence(tmp_path, monkeypatch, capsys):
+    reports_dir = tmp_path / "reports"
+    reports_dir.mkdir()
+    monkeypatch.setattr(compliguard_main, "_reports_dir", lambda: reports_dir)
+
+    assert main(["demo", "--plain"]) == 0
+    out = capsys.readouterr().out
+    assert "HOLD ATTESTATION" in out
+    assert "AFTER UNTRUSTED FETCH" in out
+    assert "CHG-1001" in out
+    assert "Evidence Chain of Custody" in out
+    assert (reports_dir / "shark-demo.decisions.json").exists()

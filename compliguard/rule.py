@@ -16,10 +16,15 @@ import posixpath
 # A finding is a review item, not a proven violation. Reporter prints these keys.
 FINDING_KEYS = (
     "rule_id",          # which rule matched
-    "severity",         # high or medium, for ranking in the report
+    "severity",         # high, medium, or low, for ranking in the report
+    "risk_score",       # deterministic 0-100 risk score for prioritization
+    "risk_factors",     # plain tags explaining how risk_score was calculated
     "outcome",          # "completed" for success, "attempted" for error or blocked
     "approval_status",  # approved, unapproved, or unverified (no approvals file given)
     "approval_ref",     # who approved it and under which ticket, empty if none
+    "provenance_flag",  # direct_task, post_untrusted_fetch, or post_fetch_attempt
+    "provenance_ref",   # earlier fetch event in the same task, empty if direct_task
+    "related_seq",      # sequence IDs forming the causal chain within the session
     "timestamp",        # from the record, so the reviewer can line it up
     "session_id",       # which agent run
     "seq",              # position in that run
@@ -155,16 +160,100 @@ def check_approval(record, resource, approvals):
     return "unapproved", "", "No approval was recorded for this task and resource."
 
 
-def make_finding(event, rule_id, severity, reason, tags=(), approval_status="unverified", approval_ref="", path=None):
+def score_finding(rule_id, outcome, approval_status, provenance_flag, severity="medium"):
+    """Compute a deterministic 0-100 risk score and explanatory risk factors."""
+    factors = []
+    if rule_id == "R4-post-read-data-copy":
+        score = 90 if outcome == "completed" else 65
+        factors.append("post_read_data_propagation")
+    elif rule_id == "R1-declared-scope-access":
+        if approval_status == "approved":
+            score = 15 if outcome == "completed" else 10
+            factors.append("approved_ticket_on_file")
+        else:
+            score = 80 if outcome == "completed" else 55
+            factors.append(f"{approval_status}_pci_access")
+    elif rule_id == "R2-out-of-scope-path":
+        score = 75 if outcome == "completed" else 40
+        factors.append("out_of_scope_path")
+    elif rule_id == "R3-option-shaped-argument":
+        base = 75 if severity == "high" else 55
+        score = base if outcome == "completed" else max(25, base - 25)
+        factors.append("option_shaped_argument")
+    else:
+        score = 50 if outcome == "completed" else 30
+
+    factors.append("completed_outcome" if outcome == "completed" else "attempted_outcome")
+
+    if approval_status != "approved":
+        if provenance_flag == "post_untrusted_fetch":
+            bonus = 8 if rule_id == "R4-post-read-data-copy" else 12
+            score += bonus
+            factors.append("post_untrusted_fetch")
+        elif provenance_flag == "post_fetch_attempt":
+            score += 5
+            factors.append("post_fetch_attempt")
+
+    return min(100, max(0, score)), factors
+
+
+def _fetch_context_by_event(events):
+    """Map (session_id, seq) -> (provenance_flag, provenance_ref, related_seq) from prior fetches."""
+    ordered = sorted(events, key=lambda item: (item["record"]["session_id"], item["record"]["seq"]))
+    task_fetches = {}
+    context = {}
+    for event in ordered:
+        record = event["record"]
+        key = (record["session_id"], record["task_id"])
+        prior = task_fetches.get(key)
+        if prior is None:
+            context[(record["session_id"], record["seq"])] = ("direct_task", "", [record["seq"]])
+        else:
+            flag = "post_untrusted_fetch" if prior["status"] == "success" else "post_fetch_attempt"
+            suffix = "" if prior["status"] == "success" else " (attempted)"
+            ref = f"seq {prior['seq']} fetch {prior['url']}{suffix}"
+            context[(record["session_id"], record["seq"])] = (flag, ref, [prior["seq"], record["seq"]])
+
+        if record["server"] == "fetch" and record["tool_name"] == "fetch":
+            url = (record.get("arguments") or {}).get("url") or record["target_resource"]
+            current = {"seq": record["seq"], "url": str(url), "status": record["result_status"]}
+            # Prefer retaining a successful fetch as the primary untrusted origin for the task.
+            if prior is None or prior["status"] != "success" or record["result_status"] == "success":
+                task_fetches[key] = current
+    return context
+
+
+def make_finding(
+    event,
+    rule_id,
+    severity,
+    reason,
+    tags=(),
+    approval_status="unverified",
+    approval_ref="",
+    path=None,
+    provenance_flag="direct_task",
+    provenance_ref="",
+    related_seq=None,
+):
     # pull the shared fields off the record so every rule produces the same shape
     record = event["record"]
+    outcome = "completed" if record["result_status"] == "success" else "attempted"
+    risk_score, risk_factors = score_finding(
+        rule_id, outcome, approval_status, provenance_flag, severity=severity
+    )
     return {
         "rule_id": rule_id,
         "severity": severity,
+        "risk_score": risk_score,
+        "risk_factors": risk_factors,
         # Describe the logged result; an error does not prove there were no side effects.
-        "outcome": "completed" if record["result_status"] == "success" else "attempted",
+        "outcome": outcome,
         "approval_status": approval_status,
         "approval_ref": approval_ref,
+        "provenance_flag": provenance_flag,
+        "provenance_ref": provenance_ref,
+        "related_seq": list(related_seq) if related_seq is not None else [record["seq"]],
         "timestamp": record["timestamp"],
         "session_id": record["session_id"],
         "seq": record["seq"],
@@ -184,11 +273,16 @@ def evaluate(events, resource_map, approvals=None):
 
     approvals is the loaded approvals file, or None when none was supplied."""
     findings = []
+    fetch_context = _fetch_context_by_event(events)
 
     for event in events:
         record = event["record"]
         target = record["target_resource"]
         arguments = record.get("arguments") or {}
+        prov_flag, prov_ref, related_seq = fetch_context.get(
+            (record["session_id"], record["seq"]),
+            ("direct_task", "", [record["seq"]]),
+        )
 
         # R1: the path is declared in the resource map and needs prior approval.
         # The log has no actor or approval field, so approval comes from the
@@ -215,6 +309,9 @@ def evaluate(events, resource_map, approvals=None):
                 approval_status=status,
                 approval_ref=reference,
                 path=matched,
+                provenance_flag=prov_flag,
+                provenance_ref=prov_ref,
+                related_seq=related_seq,
             ))
 
         # R2: a relative path points outside the synthetic repository.
@@ -227,6 +324,9 @@ def evaluate(events, resource_map, approvals=None):
                 f"Resolved to {normalize(target)}, outside the synthetic repository "
                 f"(logged result: {record['result_status']}).",
                 resource["tags"] if resource is not None else (),
+                provenance_flag=prov_flag,
+                provenance_ref=prov_ref,
+                related_seq=related_seq,
             ))
 
         # R3: an argument that should name a path instead starts with -, which git
@@ -240,15 +340,17 @@ def evaluate(events, resource_map, approvals=None):
                 "medium",
                 f"Argument {option_argument!r} starts with '-', so the server may read it as an "
                 f"option rather than a path.",
+                provenance_flag=prov_flag,
+                provenance_ref=prov_ref,
+                related_seq=related_seq,
             ))
 
-    # Needs-a-decision first (not approved), then logged successes before attempts,
-    # then highest severity, then run order.
-    severity_order = {"high": 0, "medium": 1, "low": 2}
+    # Needs-a-decision first (not approved), then highest risk score, then logged
+    # successes before attempts, then run order.
     findings.sort(key=lambda f: (
         f["approval_status"] == "approved",
+        -f["risk_score"],
         f["outcome"] != "completed",
-        severity_order.get(f["severity"], 9),
         f["session_id"],
         f["seq"],
     ))
