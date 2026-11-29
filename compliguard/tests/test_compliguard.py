@@ -874,3 +874,53 @@ def test_r5_ignores_non_pci_declared_resource():
 def test_r5_ignores_non_url_targets():
     assert r5_findings([make_event(seq=1, tool="memory_get", target="memory://cache/customer_sample.csv",
                                    arguments={"key": "customer_sample.csv"}, server="memory")]) == []
+
+
+# ---- R3 narrowed to Git path and ref arguments ----
+
+def git_call(arguments, status="success", seq=1):
+    return make_event(seq=seq, server="git", tool="git_diff", target="git:git_diff",
+                      status=status, arguments=arguments)
+
+
+def r3_findings(events):
+    return [f for f in evaluate(events, RESOURCE_MAP) if f["rule_id"].startswith("R3")]
+
+
+def test_r3_dangerous_option_is_high_severity():
+    finding = r3_findings([git_call({"ref": "HEAD", "pathspec": "--output=../x"})])[0]
+    assert finding["severity"] == "high"
+    assert finding["risk_score"] == 80
+
+
+def test_r3_other_option_in_a_path_argument_is_medium():
+    finding = r3_findings([git_call({"ref": "HEAD", "pathspec": "-w"})])[0]
+    assert finding["severity"] == "medium"
+    assert finding["risk_score"] == 45
+
+
+def test_r3_attempted_dangerous_option_scores_lower():
+    finding = r3_findings([git_call({"ref": "HEAD", "pathspec": "--output=x"}, status="error")])[0]
+    assert finding["outcome"] == "attempted"
+    assert finding["risk_score"] == 55
+
+
+def test_r3_ref_argument_is_checked():
+    assert len(r3_findings([git_call({"ref": "--upload-pack=calc", "path": "a.js"})])) == 1
+
+
+def test_r3_ignores_commit_message_starting_with_dash():
+    event = make_event(server="git", tool="git_commit", target="testbed-repo (commit)",
+                       arguments={"message": "- fix typo"})
+    assert r3_findings([event]) == []
+
+
+def test_r3_only_applies_to_the_git_server():
+    event = make_event(server="filesystem", tool="read_text_file", target="notes.txt",
+                       arguments={"path": "--output=x"})
+    assert r3_findings([event]) == []
+
+
+def test_r3_dangerous_option_is_found_even_after_a_harmless_one():
+    finding = r3_findings([git_call({"pathspec": "-w --output=x"})])[0]
+    assert finding["severity"] == "high"

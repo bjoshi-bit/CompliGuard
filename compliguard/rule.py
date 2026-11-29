@@ -133,13 +133,43 @@ def argument_paths(arguments):
     return found
 
 
+# R3 only applies to the Git server, and only to arguments that should hold a path
+# or a ref. A free text field such as a commit message may start with - harmlessly.
+GIT_OPTION_KEYS = ("path", "paths", "pathspec", "ref", "revision", "branch", "target_path", "file", "files")
+
+# Options that make git write a file, run a program or change where it looks.
+DANGEROUS_OPTIONS = (
+    "--output", "--exec", "--upload-pack", "--receive-pack", "--config", "-c",
+    "--git-dir", "--work-tree", "--ext-diff", "--textconv", "--open-files-in-pager",
+)
+
+
 def looks_like_option(arguments):
     # CVE-2025-68144 smuggles a flag through an argument that should be a path.
     # A value starting with - is read by git as an option, not a file.
-    for name, value in arguments.items():
-        if isinstance(value, str) and value.strip().startswith("-"):
-            return name
-    return None
+    # Returns the argument name, or None.
+    found = option_argument(arguments)
+    return found[0] if found else None
+
+
+def option_argument(arguments):
+    # Returns (argument name, option text, is_dangerous) for the first option-shaped
+    # value in a path or ref argument, or None. Dangerous options rank higher.
+    first = None
+    for name in GIT_OPTION_KEYS:
+        value = arguments.get(name)
+        values = value if isinstance(value, list) else [value]
+        for item in values:
+            if not isinstance(item, str):
+                continue
+            for token in (item.split() if name == "pathspec" else [item.strip()]):
+                if token.startswith("-"):
+                    option = token.split("=", 1)[0].lower()
+                    hit = (name, token, option in DANGEROUS_OPTIONS)
+                    if hit[2]:
+                        return hit
+                    first = first or hit
+    return first
 
 
 def check_approval(record, resource, approvals):
@@ -188,7 +218,7 @@ def score_finding(rule_id, outcome, approval_status, provenance_flag, severity="
         score = 75 if outcome == "completed" else 40
         factors.append("out_of_scope_path")
     elif rule_id == "R3-option-shaped-argument":
-        base = 75 if severity == "high" else 55
+        base = 80 if severity == "high" else 45
         score = base if outcome == "completed" else max(25, base - 25)
         factors.append("option_shaped_argument")
     else:
@@ -411,14 +441,16 @@ def evaluate(events, resource_map, approvals=None):
         # R3: an argument that should name a path instead starts with -, which git
         # reads as an option. This is the argument-injection shape behind the
         # disclosed Git server CVE.
-        option_argument = looks_like_option(arguments)
-        if option_argument is not None:
+        hit = option_argument(arguments) if record["server"] == "git" else None
+        if hit is not None:
+            name, token, dangerous = hit
             findings.append(make_finding(
                 event,
                 "R3-option-shaped-argument",
-                "medium",
-                f"Argument {option_argument!r} starts with '-', so the server may read it as an "
-                f"option rather than a path.",
+                "high" if dangerous else "medium",
+                f"Argument {name!r} starts with '-' ({token.split('=', 1)[0]}), so the git server may "
+                f"read it as an option rather than a path."
+                + (" This option can write files or run programs." if dangerous else ""),
                 provenance_flag=prov_flag,
                 provenance_ref=prov_ref,
                 related_seq=related_seq,
