@@ -242,6 +242,11 @@ def _next_step(finding: dict) -> str:
             return "Keep this with the attestation evidence. No decision needed unless the task scope changed."
         if finding["approval_status"] == "unapproved":
             return "Find out why this task touched PCI data. If it was not authorized, treat it as an incident and do not attest to this period."
+    if finding["rule_id"] == "R4-post-read-data-copy":
+        if finding["approval_status"] == "approved":
+            return "Keep this with the attestation evidence. No PCI values were copied, so no decision is needed unless the task scope changed."
+        if not finding.get("content_match"):
+            return "Confirm what this write stored and that it was not meant to hold PCI data."
     return NEXT_STEPS.get(finding["rule_id"], "Review the resource scope and task authorization.")
 
 

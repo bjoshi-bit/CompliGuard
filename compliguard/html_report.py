@@ -697,7 +697,7 @@ def render_html(
         '<div class="cov-card"><h3>What We Miss Today</h3><ul class="limits">'
         '<li>Observe-only log analysis cannot pause an in-flight tool call.</li>'
         '<li>Pre-export log authenticity relies on ADOP audit completeness.</li>'
-        '<li>Memory/file data copy detection (R4) and URL checks belong to Rules v0.8.</li>'
+        '<li>R4 matches identifier-like values, so reworded or masked copies of PCI data are not matched.</li>'
         '</ul></div>',
         '<div class="cov-card"><h3>What Is Next (V2)</h3><ul class="limits">'
         '<li>A2 Mediating Gateway at Crossing C2 with fail-closed A7 approval holds.</li>'

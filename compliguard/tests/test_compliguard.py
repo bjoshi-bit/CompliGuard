@@ -981,3 +981,14 @@ def test_r2_failed_git_init_is_medium():
 def test_r2_other_git_tools_are_not_treated_like_git_init():
     event = make_event(server="git", tool="git_status", target="testbed-repo (status)", arguments={})
     assert r2_findings([event]) == []
+
+
+def test_r4_next_step_text_depends_on_approval_and_copied_values():
+    from compliguard.reporter import _next_step
+    base = [pci_read(), memory_write(2, "checked the card column")]
+    approved = r4_findings(base, approvals_for("task-a"))[0]
+    assert "no decision is needed" in _next_step(approved)
+    plain = r4_findings(base)[0]
+    assert "exposure incident" not in _next_step(plain)
+    copied = r4_findings([pci_read(), memory_write(2, "4111-1111-1111-1111 CUST_0001 CUST_0002")])[0]
+    assert "exposure incident" in _next_step(copied)
