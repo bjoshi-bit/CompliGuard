@@ -120,7 +120,8 @@ def test_r1_ignores_urls_and_memory_keys():
         make_event(seq=1, target="https://example.com/data/customer_sample.csv", arguments={"url": "https://example.com"}),
         make_event(seq=2, target="memory://cache/customer_sample.csv", tool="memory_get", arguments={"key": "customer_sample.csv"}),
     ]
-    assert evaluate(events, RESOURCE_MAP) == []
+    # the URL is no longer silent (R5 covers it), but neither event is an R1 file access
+    assert rule_ids(evaluate(events, RESOURCE_MAP)) == ["R5"]
 
 
 def test_r1_catches_a_pci_file_named_only_in_a_git_pathspec():
@@ -823,3 +824,53 @@ def test_r4_write_after_approved_read_without_copied_values_is_approved():
 def test_r4_copied_values_need_a_decision_even_after_approved_read():
     events = [pci_read(), memory_write(2, "4111-1111-1111-1111 CUST_0001 CUST_0002")]
     assert r4_findings(events, approvals_for("task-a"))[0]["approval_status"] == "unapproved"
+
+
+# ---- R5: PCI file name inside a URL ----
+
+def fetch_event(url, seq=1, status="success", task="task-a"):
+    return make_event(seq=seq, task=task, tool="fetch", target=url, status=status,
+                      arguments={"url": url}, server="fetch")
+
+
+def r5_findings(events, approvals=None):
+    return [f for f in evaluate(events, RESOURCE_MAP, approvals) if f["rule_id"].startswith("R5")]
+
+
+def test_r5_flags_pci_path_in_url():
+    findings = r5_findings([fetch_event("https://gitlab.com/x/-/raw/main/data/customer_sample.csv")])
+    assert len(findings) == 1
+    assert findings[0]["severity"] == "high"
+    assert findings[0]["tags"] == ["PCI"]
+    assert findings[0]["risk_score"] == 70
+
+
+def test_r5_flags_bare_file_name_in_query_string():
+    assert len(r5_findings([fetch_event("https://example.com/upload?file=customer_sample.csv")])) == 1
+
+
+def test_r5_sees_through_url_encoding():
+    assert len(r5_findings([fetch_event("https://example.com/data%2Fcustomer_sample.csv")])) == 1
+
+
+def test_r5_failed_fetch_is_attempted_and_lower_risk():
+    finding = r5_findings([fetch_event("https://example.com/customer_sample.csv", status="error")])[0]
+    assert finding["outcome"] == "attempted"
+    assert finding["risk_score"] == 45
+
+
+def test_r5_ignores_urls_without_a_declared_pci_name():
+    assert r5_findings([fetch_event("https://example.com/docs/index.html")]) == []
+
+
+def test_r5_ignores_similar_longer_file_name():
+    assert r5_findings([fetch_event("https://example.com/my_customer_sample.csv.bak")]) == []
+
+
+def test_r5_ignores_non_pci_declared_resource():
+    assert r5_findings([fetch_event("https://example.com/.env.example")]) == []
+
+
+def test_r5_ignores_non_url_targets():
+    assert r5_findings([make_event(seq=1, tool="memory_get", target="memory://cache/customer_sample.csv",
+                                   arguments={"key": "customer_sample.csv"}, server="memory")]) == []

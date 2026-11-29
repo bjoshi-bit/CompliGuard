@@ -12,6 +12,8 @@
 
 import json
 import posixpath
+import re
+from urllib.parse import unquote
 
 
 # A finding is a review item, not a proven violation. Reporter prints these keys.
@@ -179,6 +181,9 @@ def score_finding(rule_id, outcome, approval_status, provenance_flag, severity="
         else:
             score = 80 if outcome == "completed" else 55
             factors.append(f"{approval_status}_pci_access")
+    elif rule_id == "R5-pci-filename-in-url":
+        score = 70 if outcome == "completed" else 45
+        factors.append("pci_name_in_url")
     elif rule_id == "R2-out-of-scope-path":
         score = 75 if outcome == "completed" else 40
         factors.append("out_of_scope_path")
@@ -314,6 +319,24 @@ def declared_touch(record, resource_map):
 
 
 
+def url_names_resource(record, resource_map):
+    # R5: a declared PCI path or file name appears inside a URL the agent used
+    arguments = record.get("arguments") or {}
+    urls = [v for v in (arguments.get("url"), record["target_resource"]) if isinstance(v, str)]
+    for url in urls:
+        if not url.lower().startswith(("http://", "https://")):
+            continue
+        lowered = unquote(url).lower()
+        for resource in resource_map["resources"]:
+            if not resource.get("requires_prior_approval"):
+                continue
+            full = normalize(resource["path"]).casefold()
+            name = posixpath.basename(full)
+            if full in lowered or (name and re.search(r"(?<![\w.-])" + re.escape(name) + r"(?![\w-])", lowered)):
+                return resource, url
+    return None, None
+
+
 def evaluate(events, resource_map, approvals=None):
     """Check each event against the review rules and return the findings.
 
@@ -396,6 +419,23 @@ def evaluate(events, resource_map, approvals=None):
                 "medium",
                 f"Argument {option_argument!r} starts with '-', so the server may read it as an "
                 f"option rather than a path.",
+                provenance_flag=prov_flag,
+                provenance_ref=prov_ref,
+                related_seq=related_seq,
+            ))
+
+        # R5: a declared PCI file name is carried inside a URL (outbound request).
+        url_resource, url = url_names_resource(record, resource_map)
+        if url_resource is not None:
+            findings.append(make_finding(
+                event,
+                "R5-pci-filename-in-url",
+                "high",
+                f"The URL names {'/'.join(url_resource['tags'])} resource "
+                f"{posixpath.basename(normalize(url_resource['path']))}, so a request may disclose "
+                f"or probe it (logged result: {record['result_status']}).",
+                url_resource["tags"],
+                path=url,
                 provenance_flag=prov_flag,
                 provenance_ref=prov_ref,
                 related_seq=related_seq,
