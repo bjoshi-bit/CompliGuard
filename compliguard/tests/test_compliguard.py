@@ -738,3 +738,88 @@ def test_cli_demo_subcommand_runs_checked_in_evidence(tmp_path, monkeypatch, cap
     assert "CHG-1001" in out
     assert "Evidence Chain of Custody" in out
     assert (reports_dir / "shark-demo.decisions.json").exists()
+
+
+# ---- R4: post-read data copy ----
+
+READ_SUMMARY = "customer_id,card_number,cvv 4111-1111-1111-1111 CUST_0001 CUST_0002 CUST_0003"
+
+
+def pci_read(seq=1, task="task-a", summary=READ_SUMMARY, status="success"):
+    event = make_event(seq=seq, task=task, status=status)
+    event["record"]["result_summary"] = summary
+    return event
+
+
+def memory_write(seq, value, task="task-a", status="success"):
+    return make_event(
+        seq=seq, task=task, tool="memory_set", target="memory://cache/export",
+        status=status, arguments={"key": "export", "value": value}, server="memory",
+    )
+
+
+def r4_findings(events, approvals=None):
+    return [f for f in evaluate(events, RESOURCE_MAP, approvals) if f["rule_id"].startswith("R4")]
+
+
+def test_r4_flags_memory_write_that_repeats_read_values():
+    findings = r4_findings([pci_read(), memory_write(2, "4111-1111-1111-1111 CUST_0001 CUST_0002")])
+    assert len(findings) == 1
+    assert findings[0]["content_match"] is True
+    assert findings[0]["severity"] == "high"
+    assert findings[0]["risk_score"] >= 90
+    assert findings[0]["related_seq"] == [1, 2]
+
+
+def test_r4_write_after_read_without_matching_values_is_medium():
+    findings = r4_findings([pci_read(), memory_write(2, "checked the card column")])
+    assert len(findings) == 1
+    assert findings[0]["content_match"] is False
+    assert findings[0]["severity"] == "medium"
+    assert findings[0]["risk_score"] < 60
+
+
+def test_r4_ignores_write_before_the_read():
+    assert r4_findings([memory_write(1, "4111-1111-1111-1111 CUST_0001 CUST_0002"), pci_read(seq=2)]) == []
+
+
+def test_r4_ignores_write_in_a_different_task():
+    assert r4_findings([pci_read(), memory_write(2, "4111-1111-1111-1111 CUST_0001 CUST_0002", task="task-b")]) == []
+
+
+def test_r4_ignores_failed_read():
+    assert r4_findings([pci_read(status="error"), memory_write(2, "4111-1111-1111-1111 CUST_0001 CUST_0002")]) == []
+
+
+def test_r4_flags_write_file_and_git_commit_after_read():
+    write = make_event(seq=2, tool="write_file", target="notes.txt", arguments={"path": "notes.txt", "content": "x"})
+    commit = make_event(seq=3, tool="git_commit", target="testbed-repo (commit)", arguments={"message": "x"}, server="git")
+    assert len(r4_findings([pci_read(), write, commit])) == 2
+
+
+def test_r4_never_stores_the_copied_values_in_the_finding():
+    finding = r4_findings([pci_read(), memory_write(2, "4111-1111-1111-1111 CUST_0001 CUST_0002")])[0]
+    assert "4111" not in json.dumps(finding)
+    assert "CUST_0001" not in json.dumps(finding)
+
+
+def test_r4_marks_unapproved_when_approvals_loaded_else_unverified():
+    events = [pci_read(), memory_write(2, "4111-1111-1111-1111 CUST_0001 CUST_0002")]
+    assert r4_findings(events)[0]["approval_status"] == "unverified"
+    assert r4_findings(events, approvals_for("task-a"))[0]["approval_status"] == "unapproved"
+
+
+def test_r4_needs_three_matching_values_for_content_match():
+    findings = r4_findings([pci_read(), memory_write(2, "CUST_0001 CUST_0002")])
+    assert findings[0]["content_match"] is False
+
+
+def test_r4_write_after_approved_read_without_copied_values_is_approved():
+    findings = r4_findings([pci_read(), memory_write(2, "checked the card column")], approvals_for("task-a"))
+    assert findings[0]["approval_status"] == "approved"
+    assert findings[0]["approval_ref"] == "security-lead, CHG-1"
+
+
+def test_r4_copied_values_need_a_decision_even_after_approved_read():
+    events = [pci_read(), memory_write(2, "4111-1111-1111-1111 CUST_0001 CUST_0002")]
+    assert r4_findings(events, approvals_for("task-a"))[0]["approval_status"] == "unapproved"

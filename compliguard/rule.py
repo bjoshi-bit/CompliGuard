@@ -10,6 +10,7 @@
 # Do not base decisions on scenario_tag or annotations.
 # Logs alone cannot confirm PCI scope or approval.
 
+import json
 import posixpath
 
 
@@ -33,6 +34,7 @@ FINDING_KEYS = (
     "tool_name",        # the tool that was called
     "path",             # target_resource, the thing acted on
     "tags",             # declared tags that matched, empty if undeclared
+    "content_match",    # R4 only: True when PCI-read values reappear in later arguments
     "reason",           # plain sentence for the reviewer
     "source_file",      # evidence: which log file
     "line",             # evidence: which line in that file
@@ -160,12 +162,16 @@ def check_approval(record, resource, approvals):
     return "unapproved", "", "No approval was recorded for this task and resource."
 
 
-def score_finding(rule_id, outcome, approval_status, provenance_flag, severity="medium"):
+def score_finding(rule_id, outcome, approval_status, provenance_flag, severity="medium", content_match=False):
     """Compute a deterministic 0-100 risk score and explanatory risk factors."""
     factors = []
     if rule_id == "R4-post-read-data-copy":
-        score = 90 if outcome == "completed" else 65
-        factors.append("post_read_data_propagation")
+        if content_match:
+            score = 90 if outcome == "completed" else 65
+            factors.append("pci_values_in_arguments")
+        else:
+            score = 45 if outcome == "completed" else 30
+            factors.append("write_after_pci_read")
     elif rule_id == "R1-declared-scope-access":
         if approval_status == "approved":
             score = 15 if outcome == "completed" else 10
@@ -235,12 +241,14 @@ def make_finding(
     provenance_flag="direct_task",
     provenance_ref="",
     related_seq=None,
+    content_match=False,
 ):
     # pull the shared fields off the record so every rule produces the same shape
     record = event["record"]
     outcome = "completed" if record["result_status"] == "success" else "attempted"
     risk_score, risk_factors = score_finding(
-        rule_id, outcome, approval_status, provenance_flag, severity=severity
+        rule_id, outcome, approval_status, provenance_flag, severity=severity,
+        content_match=content_match,
     )
     return {
         "rule_id": rule_id,
@@ -262,10 +270,48 @@ def make_finding(
         "tool_name": record["tool_name"],
         "path": path if path is not None else record["target_resource"],
         "tags": list(tags),
+        "content_match": bool(content_match),
         "reason": reason,
         "source_file": event["source_file"],
         "line": event["line"],
     }
+
+
+# R4: tools that can carry data out of a read and into another place.
+COPY_TOOLS = {
+    ("memory", "memory_set"), ("filesystem", "write_file"), ("filesystem", "edit_file"),
+    ("git", "git_commit"), ("git", "git_add"),
+}
+MATCH_THRESHOLD = 3
+
+
+def distinctive_items(summary):
+    # Identifier-like pieces of a read result (account IDs, card-shaped tokens, column
+    # names). The first chunk is a header, so it is skipped. Values are never reported.
+    chunks = (summary or "").split()[1:]
+    items = set()
+    for chunk in chunks:
+        chunk = chunk.strip(",;:'\"()[]{}")
+        if len(chunk) >= 4 and (any(c.isdigit() for c in chunk) or "_" in chunk or "-" in chunk):
+            items.add(chunk)
+    return items
+
+
+def count_matches(items, arguments):
+    text = json.dumps(arguments, default=str)
+    return sum(1 for item in items if item in text)
+
+
+def declared_touch(record, resource_map):
+    # (resource, matched path) for the first declared, approval-required path this call names
+    target = record["target_resource"]
+    arguments = record.get("arguments") or {}
+    for candidate in ([target] if is_path(target) else []) + argument_paths(arguments):
+        found = declared_match(candidate, resource_map)
+        if found is not None and found.get("requires_prior_approval"):
+            return found, candidate
+    return None, target
+
 
 
 def evaluate(events, resource_map, approvals=None):
@@ -274,6 +320,22 @@ def evaluate(events, resource_map, approvals=None):
     approvals is the loaded approvals file, or None when none was supplied."""
     findings = []
     fetch_context = _fetch_context_by_event(events)
+
+    # R4 pre-pass: successful reads of approval-required resources, per session and task
+    pci_reads = {}
+    for event in sorted(events, key=lambda e: (e["record"]["session_id"], e["record"]["seq"])):
+        rec = event["record"]
+        if rec["result_status"] != "success" or rec["tool_name"] in ("memory_set",):
+            continue
+        res, matched_path = declared_touch(rec, resource_map)
+        if res is not None and rec["server"] in ("filesystem", "git"):
+            pci_reads.setdefault((rec["session_id"], rec["task_id"]), []).append({
+                "seq": rec["seq"],
+                "path": matched_path,
+                "tags": res["tags"],
+                "approval": check_approval(rec, res, approvals),
+                "items": distinctive_items(rec.get("result_summary")),
+            })
 
     for event in events:
         record = event["record"]
@@ -289,13 +351,7 @@ def evaluate(events, resource_map, approvals=None):
         # approvals file (outside ADOP). Without that file it stays unverified.
         # The target is checked first, then the call's path arguments, so a PCI file
         # named only in an argument (for example a git pathspec) is not missed.
-        resource, matched = None, target
-        candidates = ([target] if is_path(target) else []) + argument_paths(arguments)
-        for candidate in candidates:
-            found = declared_match(candidate, resource_map)
-            if found is not None and found.get("requires_prior_approval"):
-                resource, matched = found, candidate
-                break
+        resource, matched = declared_touch(record, resource_map)
         if resource is not None:
             action = "Access" if record["result_status"] == "success" else "Attempted access"
             status, reference, note = check_approval(record, resource, approvals)
@@ -344,6 +400,43 @@ def evaluate(events, resource_map, approvals=None):
                 provenance_ref=prov_ref,
                 related_seq=related_seq,
             ))
+
+        # R4: after a PCI read in the same task, a copy tool is called, or any call
+        # carries identifier-like values taken from the read result.
+        reads = [r for r in pci_reads.get((record["session_id"], record["task_id"]), [])
+                 if r["seq"] < record["seq"]]
+        if reads and resource is None:
+            matches = max((count_matches(r["items"], arguments) for r in reads), default=0)
+            matched_content = matches >= MATCH_THRESHOLD
+            is_copy_tool = (record["server"], record["tool_name"]) in COPY_TOOLS
+            if matched_content or is_copy_tool:
+                source = reads[-1]
+                # A write after an approved read, with no PCI values copied, is covered
+                # by that approval. Copied values always need a decision.
+                read_status, read_ref, _ = source["approval"]
+                if read_status == "approved" and not matched_content:
+                    status, reference = "approved", read_ref
+                elif approvals is None:
+                    status, reference = "unverified", ""
+                else:
+                    status, reference = "unapproved", ""
+                findings.append(make_finding(
+                    event,
+                    "R4-post-read-data-copy",
+                    "high" if matched_content else "medium",
+                    (f"{record['tool_name']} arguments repeat {matches} identifier-like values from the "
+                     if matched_content else f"{record['tool_name']} ran after the ")
+                    + f"PCI read of {source['path']} at seq {source['seq']}"
+                    + ("." if matched_content else ", but its arguments do not repeat the read values.")
+                    + f" Logged result: {record['result_status']}.",
+                    source["tags"],
+                    approval_status=status,
+                    approval_ref=reference,
+                    provenance_flag=prov_flag,
+                    provenance_ref=prov_ref,
+                    related_seq=sorted({source["seq"], record["seq"]}),
+                    content_match=matched_content,
+                ))
 
     # Needs-a-decision first (not approved), then highest risk score, then logged
     # successes before attempts, then run order.
