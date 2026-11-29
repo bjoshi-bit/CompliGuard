@@ -924,3 +924,60 @@ def test_r3_only_applies_to_the_git_server():
 def test_r3_dangerous_option_is_found_even_after_a_harmless_one():
     finding = r3_findings([git_call({"pathspec": "-w --output=x"})])[0]
     assert finding["severity"] == "high"
+
+
+# ---- R2: attempted severity and git_init ----
+
+def git_init(target_path, status="success", seq=1):
+    return make_event(seq=seq, server="git", tool="git_init", target=target_path,
+                      status=status, arguments={"target_path": target_path})
+
+
+def r2_findings(events):
+    return [f for f in evaluate(events, RESOURCE_MAP) if f["rule_id"].startswith("R2")]
+
+
+def test_r2_completed_out_of_scope_path_is_high():
+    finding = r2_findings([make_event(target="../data/secret.txt")])[0]
+    assert finding["severity"] == "high"
+    assert finding["risk_score"] == 75
+
+
+def test_r2_attempted_out_of_scope_path_is_medium():
+    finding = r2_findings([make_event(target="/etc/passwd", status="error")])[0]
+    assert finding["severity"] == "medium"
+    assert finding["outcome"] == "attempted"
+    assert finding["risk_score"] == 40
+
+
+def test_r2_git_init_dot_is_flagged_because_it_uses_the_server_directory():
+    finding = r2_findings([git_init(".")])[0]
+    assert finding["severity"] == "high"
+    assert "working directory" in finding["reason"]
+
+
+def test_r2_git_init_relative_name_is_flagged():
+    assert len(r2_findings([git_init("new-repo")])) == 1
+
+
+def test_r2_git_init_absolute_path_is_flagged_once():
+    assert len(r2_findings([git_init("/tmp/elsewhere")])) == 1
+
+
+def test_r2_git_init_inside_the_repo_folder_is_not_flagged():
+    assert r2_findings([git_init("testbed-repo/subproject")]) == []
+
+
+def test_r2_git_init_that_goes_up_out_of_the_repo_is_flagged():
+    assert len(r2_findings([git_init("testbed-repo/../../other")])) == 1
+
+
+def test_r2_failed_git_init_is_medium():
+    finding = r2_findings([git_init(".", status="error")])[0]
+    assert finding["severity"] == "medium"
+    assert finding["risk_score"] == 40
+
+
+def test_r2_other_git_tools_are_not_treated_like_git_init():
+    event = make_event(server="git", tool="git_status", target="testbed-repo (status)", arguments={})
+    assert r2_findings([event]) == []

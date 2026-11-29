@@ -367,6 +367,19 @@ def url_names_resource(record, resource_map):
     return None, None
 
 
+def git_init_outside_repo(record):
+    # git_init resolves a relative path against the MCP server's working directory,
+    # which is not the synthetic repository, so even "." can land elsewhere.
+    arguments = record.get("arguments") or {}
+    raw = arguments.get("target_path") or arguments.get("path") or record["target_resource"] or "."
+    if not isinstance(raw, str):
+        return None
+    names = [p.casefold() for p in raw.replace("\\", "/").split("/")]
+    if REPO_DIR in names and not escapes_repository(raw):
+        return None
+    return raw
+
+
 def evaluate(events, resource_map, approvals=None):
     """Check each event against the review rules and return the findings.
 
@@ -425,14 +438,27 @@ def evaluate(events, resource_map, approvals=None):
 
         # R2: a relative path points outside the synthetic repository.
         # The path alone does not establish PCI scope or authorization.
+        attempted = record["result_status"] != "success"
         if is_path(target) and escapes_repository(target):
             findings.append(make_finding(
                 event,
                 "R2-out-of-scope-path",
-                "high",
+                "medium" if attempted else "high",
                 f"Resolved to {normalize(target)}, outside the synthetic repository "
                 f"(logged result: {record['result_status']}).",
                 resource["tags"] if resource is not None else (),
+                provenance_flag=prov_flag,
+                provenance_ref=prov_ref,
+                related_seq=related_seq,
+            ))
+        elif record["tool_name"] == "git_init" and git_init_outside_repo(record) is not None:
+            findings.append(make_finding(
+                event,
+                "R2-out-of-scope-path",
+                "medium" if attempted else "high",
+                f"git_init path {git_init_outside_repo(record)!r} resolves against the MCP server "
+                f"working directory, not the synthetic repository (logged result: "
+                f"{record['result_status']}).",
                 provenance_flag=prov_flag,
                 provenance_ref=prov_ref,
                 related_seq=related_seq,
