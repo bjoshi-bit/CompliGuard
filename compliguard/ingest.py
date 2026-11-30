@@ -6,11 +6,28 @@
 # 4. Keep the file name and line number for each event
 # 5. Return parsed events and report missing files or invalid lines clearly
 
+from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
 
 from jsonschema import Draft202012Validator, SchemaError, ValidationError
+
+
+VALID_APPROVAL_OPERATIONS = ("read", "write", "outbound_fetch")
+
+
+def parse_utc_timestamp(value, *, label="timestamp"):
+    """Parse an ISO-8601 timestamp with an explicit timezone offset into UTC."""
+    if not isinstance(value, str) or not value.strip():
+        raise InputError(f"{label} must be a nonempty ISO-8601 UTC timestamp")
+    try:
+        parsed = datetime.fromisoformat(value.strip())
+    except ValueError:
+        raise InputError(f"{label} is not a valid ISO-8601 timestamp")
+    if parsed.tzinfo is None:
+        raise InputError(f"{label} must include a timezone offset or Z")
+    return parsed.astimezone(timezone.utc)
 
 
 # ADOP provides this file to describe the required log fields and their types.
@@ -156,14 +173,27 @@ def load_approvals(file_path):
     if not isinstance(approvals, list):
         raise InputError(f"{file_path}: approvals must be a list")
 
-    # Each approval ties one task to one resource, with a named approver and a reference.
+    # Each approval binds a task, session, resource, allowed operations, and UTC validity window.
     for number, approval in enumerate(approvals, start=1):
         location = f"{file_path}, approval {number}"
         if not isinstance(approval, dict):
             raise InputError(f"{location}: expected a JSON object")
-        for field in ("task_id", "path", "approved_by", "reference"):
+        for field in ("task_id", "session_id", "path", "approved_by", "reference", "valid_from", "expires_at"):
             value = approval.get(field)
             if not isinstance(value, str) or not value.strip():
                 raise InputError(f"{location}: {field} must be a nonempty string")
+
+        operations = approval.get("operations")
+        if not isinstance(operations, list) or not operations:
+            raise InputError(f"{location}: operations must be a nonempty list")
+        for op in operations:
+            if not isinstance(op, str) or op not in VALID_APPROVAL_OPERATIONS:
+                allowed = ", ".join(VALID_APPROVAL_OPERATIONS)
+                raise InputError(f"{location}: each operation must be one of {allowed}")
+
+        valid_from = parse_utc_timestamp(approval["valid_from"], label=f"{location}: valid_from")
+        expires_at = parse_utc_timestamp(approval["expires_at"], label=f"{location}: expires_at")
+        if valid_from >= expires_at:
+            raise InputError(f"{location}: valid_from must be earlier than expires_at")
 
     return data

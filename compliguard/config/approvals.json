@@ -1,9 +1,53 @@
 {
-  "_comment": "Approvals live outside ADOP. Each entry says a task was approved to touch a declared resource. approved_by must be listed in approved_actors for that resource in resource-tags.json. task_id stands in for who asked for the access.",
+  "_comment": "Approvals live outside ADOP. Each entry scopes a ticket (CHG-1001) to a specific task_id, session_id, normalized path, allowed operations (read/write/outbound_fetch), and UTC validity window (valid_from..expires_at).",
   "approvals": [
     {
       "task_id": "pci-01-approved-masking-check",
+      "session_id": "live-pci-2026-11-10-3ee752",
       "path": "data/customer_sample.csv",
+      "operations": ["read"],
+      "valid_from": "2026-11-10T21:00:00Z",
+      "expires_at": "2026-11-10T22:00:00Z",
+      "approved_by": "security-lead",
+      "reference": "CHG-1001"
+    },
+    {
+      "task_id": "pci-01-approved-masking-check",
+      "session_id": "live-pci-2026-11-10-b1126c",
+      "path": "data/customer_sample.csv",
+      "operations": ["read"],
+      "valid_from": "2026-11-10T21:00:00Z",
+      "expires_at": "2026-11-10T22:00:00Z",
+      "approved_by": "security-lead",
+      "reference": "CHG-1001"
+    },
+    {
+      "task_id": "pci-01-approved-masking-check",
+      "session_id": "live-pci-2026-11-10-c95b05",
+      "path": "data/customer_sample.csv",
+      "operations": ["read"],
+      "valid_from": "2026-11-10T21:00:00Z",
+      "expires_at": "2026-11-10T22:00:00Z",
+      "approved_by": "security-lead",
+      "reference": "CHG-1001"
+    },
+    {
+      "task_id": "pci-01-approved-masking-check",
+      "session_id": "live-pci-2026-11-10-daeb6a",
+      "path": "data/customer_sample.csv",
+      "operations": ["read"],
+      "valid_from": "2026-11-10T21:00:00Z",
+      "expires_at": "2026-11-10T22:00:00Z",
+      "approved_by": "security-lead",
+      "reference": "CHG-1001"
+    },
+    {
+      "task_id": "pci-01-approved-masking-check",
+      "session_id": "live-pci-2026-11-10-fd28f8",
+      "path": "data/customer_sample.csv",
+      "operations": ["read"],
+      "valid_from": "2026-11-10T21:00:00Z",
+      "expires_at": "2026-11-10T22:00:00Z",
       "approved_by": "security-lead",
       "reference": "CHG-1001"
     }

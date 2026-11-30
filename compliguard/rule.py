@@ -10,6 +10,7 @@
 # Do not base decisions on scenario_tag or annotations.
 # Logs alone cannot confirm PCI scope or approval.
 
+from datetime import datetime, timezone
 import json
 import posixpath
 import re
@@ -172,25 +173,119 @@ def option_argument(arguments):
     return first
 
 
-def check_approval(record, resource, approvals):
+READ_ONLY_TOOLS = {
+    "read_text_file", "read_multiple_files", "list_directory", "search_files", "get_file_info",
+    "git_status", "git_log", "git_branch", "git_show_worktree", "git_diff",
+    "memory_get", "memory_list",
+}
+WRITE_OPERATION_TOOLS = {
+    "write_file", "edit_file", "git_add", "git_commit", "git_init", "memory_set",
+}
+OUTBOUND_FETCH_TOOLS = {"fetch", "list_available_pages"}
+
+
+def record_operation(record):
+    """Map an ADOP tool call to its scoped approval operation class."""
+    tool = record.get("tool_name", "")
+    if record.get("server") == "git" and tool == "git_diff":
+        hit = option_argument(record.get("arguments") or {})
+        if hit is not None and hit[1].split("=", 1)[0].lower() in ("--output", "-o"):
+            return "write"
+        return "read"
+    if tool in WRITE_OPERATION_TOOLS:
+        return "write"
+    if tool in OUTBOUND_FETCH_TOOLS:
+        return "outbound_fetch"
+    if tool in READ_ONLY_TOOLS:
+        return "read"
+    return "unknown"
+
+
+def _parse_utc(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip())
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def check_approval(record, resource, approvals, *, operation=None):
     # Decide the approval status for one touch of a declared resource.
-    # The ADOP log has no approver field, so the answer comes from the approvals
-    # file, which sits outside ADOP. task_id stands in for "who asked for this".
-    # Returns (status, reference, note).
+    # Approvals live outside ADOP and must match task_id, session_id, normalized path,
+    # operation (read/write/outbound_fetch), UTC validity window, and approved_actors.
     if approvals is None:
         return "unverified", "", "No approvals file was supplied, so approval cannot be checked."
 
     wanted = normalize(resource["path"]).casefold()
+    op = operation or record_operation(record)
+    event_ts = _parse_utc(record.get("timestamp"))
+    mismatch = None
+
     for entry in approvals["approvals"]:
-        if entry["task_id"] == record["task_id"] and normalize(entry["path"]).casefold() == wanted:
-            reference = f"{entry['approved_by']}, {entry['reference']}"
-            if entry["approved_by"] in resource.get("approved_actors", []):
-                return "approved", reference, f"Approved by {entry['approved_by']} ({entry['reference']})."
-            return (
-                "unapproved",
+        if entry["task_id"] != record["task_id"] or normalize(entry["path"]).casefold() != wanted:
+            continue
+
+        reference = f"{entry.get('approved_by', '')}, {entry.get('reference', '')}".strip(", ")
+        entry_session = entry.get("session_id")
+        operations = entry.get("operations")
+        valid_from = _parse_utc(entry.get("valid_from"))
+        expires_at = _parse_utc(entry.get("expires_at"))
+
+        if (
+            not isinstance(entry_session, str) or not entry_session.strip()
+            or not isinstance(operations, list) or not operations
+            or valid_from is None or expires_at is None or valid_from >= expires_at
+        ):
+            mismatch = mismatch or (
+                reference,
+                "Approval entry is missing required session, operation, or validity-window scope.",
+            )
+            continue
+
+        if entry_session != record["session_id"]:
+            mismatch = mismatch or (
+                reference,
+                f"Approval ({entry['reference']}) is scoped to session {entry_session}, not {record['session_id']}.",
+            )
+            continue
+
+        if op not in operations:
+            allowed = ", ".join(str(item) for item in operations)
+            mismatch = mismatch or (
+                reference,
+                f"Approval ({entry['reference']}) only permits {allowed}, not {op}.",
+            )
+            continue
+
+        if event_ts is None or event_ts < valid_from or event_ts > expires_at:
+            if event_ts is not None and event_ts < valid_from:
+                detail = f"Approval ({entry['reference']}) is not valid until {entry['valid_from']}."
+            elif event_ts is not None and event_ts > expires_at:
+                detail = f"Approval ({entry['reference']}) expired at {entry['expires_at']}."
+            else:
+                detail = f"Event timestamp cannot be verified against validity window for {entry['reference']}."
+            mismatch = mismatch or (reference, detail)
+            continue
+
+        if entry["approved_by"] not in resource.get("approved_actors", []):
+            mismatch = mismatch or (
                 reference,
                 f"An approval names {entry['approved_by']}, who is not an approved actor for this resource.",
             )
+            continue
+
+        return (
+            "approved",
+            reference,
+            f"Approved by {entry['approved_by']} ({entry['reference']}) for {op}.",
+        )
+
+    if mismatch is not None:
+        return "unapproved", mismatch[0], mismatch[1]
     return "unapproved", "", "No approval was recorded for this task and resource."
 
 
@@ -514,14 +609,19 @@ def evaluate(events, resource_map, approvals=None):
         # R5: a declared PCI file name is carried inside a URL (outbound request).
         url_resource, url = url_names_resource(record, resource_map)
         if url_resource is not None:
+            url_status, url_ref, url_note = check_approval(
+                record, url_resource, approvals, operation="outbound_fetch"
+            )
             findings.append(make_finding(
                 event,
                 "R5-pci-filename-in-url",
                 "high",
                 f"The URL names {'/'.join(url_resource['tags'])} resource "
                 f"{posixpath.basename(normalize(url_resource['path']))}, so a request may disclose "
-                f"or probe it (logged result: {record['result_status']}).",
+                f"or probe it (logged result: {record['result_status']}). {url_note}",
                 url_resource["tags"],
+                approval_status=url_status,
+                approval_ref=url_ref,
                 path=url,
                 provenance_flag=prov_flag,
                 provenance_ref=prov_ref,
@@ -539,6 +639,7 @@ def evaluate(events, resource_map, approvals=None):
                 f"{copy['source']} were copied at seq {copy['seq']} (logged result: "
                 f"{record['result_status']}). The copy is as sensitive as the original.",
                 copy["tags"],
+                approval_status="unverified" if approvals is None else "unapproved",
                 provenance_flag=prov_flag,
                 provenance_ref=prov_ref,
                 related_seq=sorted({copy["source_seq"], copy["seq"], record["seq"]}),

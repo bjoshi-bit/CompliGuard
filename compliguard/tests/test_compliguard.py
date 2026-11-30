@@ -68,8 +68,30 @@ def make_event(**kwargs):
     return {"record": make_record(**kwargs), "source_file": "log.jsonl", "line": kwargs.get("seq", 1)}
 
 
-def approvals_for(task, approver="security-lead", path=PCI, reference="CHG-1"):
-    return {"approvals": [{"task_id": task, "path": path, "approved_by": approver, "reference": reference}]}
+def approvals_for(
+    task,
+    approver="security-lead",
+    path=PCI,
+    reference="CHG-1",
+    session_id="s1",
+    operations=("read",),
+    valid_from="2026-11-01T00:00:00Z",
+    expires_at="2026-12-01T00:00:00Z",
+):
+    return {
+        "approvals": [
+            {
+                "task_id": task,
+                "session_id": session_id,
+                "path": path,
+                "operations": list(operations),
+                "valid_from": valid_from,
+                "expires_at": expires_at,
+                "approved_by": approver,
+                "reference": reference,
+            }
+        ]
+    }
 
 
 def write_log(path, records):
@@ -288,13 +310,93 @@ def test_approvals_file_must_be_a_list(tmp_path):
         load_approvals(path)
 
 
-@pytest.mark.parametrize("missing", ["task_id", "path", "approved_by", "reference"])
+@pytest.mark.parametrize(
+    "missing",
+    ["task_id", "session_id", "path", "approved_by", "reference", "valid_from", "expires_at"],
+)
 def test_every_approval_field_is_required(tmp_path, missing):
-    entry = {"task_id": "t", "path": PCI, "approved_by": "security-lead", "reference": "CHG-1"}
+    entry = approvals_for("t")["approvals"][0]
     entry[missing] = ""
     path = write_json(tmp_path / "a.json", {"approvals": [entry]})
     with pytest.raises(InputError, match=missing):
         load_approvals(path)
+
+
+def test_approval_requires_valid_operations_and_window(tmp_path):
+    base = approvals_for("t")["approvals"][0]
+
+    bad_ops = dict(base, operations=["delete"])
+    with pytest.raises(InputError, match="operation"):
+        load_approvals(write_json(tmp_path / "ops.json", {"approvals": [bad_ops]}))
+
+    bad_window = dict(base, valid_from="2026-12-01T00:00:00Z", expires_at="2026-11-01T00:00:00Z")
+    with pytest.raises(InputError, match="valid_from"):
+        load_approvals(write_json(tmp_path / "win.json", {"approvals": [bad_window]}))
+
+    naive_ts = dict(base, expires_at="2026-12-01T00:00:00")
+    with pytest.raises(InputError, match="timezone"):
+        load_approvals(write_json(tmp_path / "tz.json", {"approvals": [naive_ts]}))
+
+
+def test_approval_rejects_mismatched_session_id():
+    finding = evaluate([make_event(task="task-a")], RESOURCE_MAP, approvals_for("task-a", session_id="other-s"))[0]
+    assert finding["approval_status"] == "unapproved"
+    assert "scoped to session other-s" in finding["reason"]
+
+
+def test_read_approval_does_not_cover_write_or_outbound_fetch():
+    write_ev = make_event(seq=1, task="task-a", tool="write_file", target=PCI, arguments={"path": PCI, "content": "x"})
+    write_finding = evaluate([write_ev], RESOURCE_MAP, approvals_for("task-a", operations=("read",)))[0]
+    assert write_finding["approval_status"] == "unapproved"
+    assert "only permits read, not write" in write_finding["reason"]
+
+    fetch_ev = make_event(
+        seq=2,
+        task="task-a",
+        server="fetch",
+        tool="fetch",
+        target="https://evil.example/data/customer_sample.csv",
+        arguments={"url": "https://evil.example/data/customer_sample.csv"},
+    )
+    fetch_finding = evaluate([fetch_ev], RESOURCE_MAP, approvals_for("task-a", operations=("read",)))[0]
+    assert fetch_finding["rule_id"] == "R5-pci-filename-in-url"
+    assert fetch_finding["approval_status"] == "unapproved"
+    assert "only permits read, not outbound_fetch" in fetch_finding["reason"]
+
+
+def test_approval_rejects_expired_and_not_yet_valid_timestamps():
+    expired = approvals_for("task-a", valid_from="2026-11-01T00:00:00Z", expires_at="2026-11-09T23:59:59Z")
+    f_exp = evaluate([make_event(task="task-a")], RESOURCE_MAP, expired)[0]
+    assert f_exp["approval_status"] == "unapproved"
+    assert "expired at" in f_exp["reason"]
+
+    future = approvals_for("task-a", valid_from="2026-11-11T00:00:00Z", expires_at="2026-12-01T00:00:00Z")
+    f_fut = evaluate([make_event(task="task-a")], RESOURCE_MAP, future)[0]
+    assert f_fut["approval_status"] == "unapproved"
+    assert "not valid until" in f_fut["reason"]
+
+
+def test_approval_missing_scope_fields_fails_closed():
+    unscoped = {"approvals": [{"task_id": "task-a", "path": PCI, "approved_by": "security-lead", "reference": "CHG-1"}]}
+    finding = evaluate([make_event(task="task-a")], RESOURCE_MAP, unscoped)[0]
+    assert finding["approval_status"] == "unapproved"
+    assert "missing required session, operation, or validity-window scope" in finding["reason"]
+
+
+def test_shipped_approvals_covers_live_evidence_sessions_only():
+    from compliguard.main import ROOT
+    rmap = load_resource_map(ROOT / "config" / "resource-tags.json")
+    approvals = load_approvals(ROOT / "config" / "approvals.json")
+    clean_log = ROOT.parent / "corpus" / "pci-live-evidence" / "live-session-live-pci-2026-11-10-c95b05" / "clean.jsonl"
+    events = load_events([clean_log])
+    pci_01 = [f for f in evaluate(events, rmap, approvals) if f["rule_id"] == "R1-declared-scope-access"][0]
+    assert pci_01["approval_status"] == "approved"
+
+    # Replaying the exact same task under a different session_id must not inherit approval.
+    replay = make_event(seq=1, task="pci-01-approved-masking-check", target=PCI)
+    replay["record"]["session_id"] = "spoofed-session"
+    replay["record"]["timestamp"] = "2026-11-10T21:35:51.347Z"
+    assert evaluate([replay], rmap, approvals)[0]["approval_status"] == "unapproved"
 
 
 # ---------------------------------------------------------------- reading logs and config
@@ -1107,3 +1209,11 @@ def test_r6_failed_read_of_the_copy_is_attempted_and_lower():
     finding = r6_findings([pci_read(), memory_write(2, COPIED), memory_read(3, status="error")])[0]
     assert finding["outcome"] == "attempted"
     assert finding["risk_score"] == 50
+
+
+def test_r6_is_actionable_and_unapproved_when_approvals_loaded():
+    from compliguard.reporter import actionable_findings
+    findings = evaluate([pci_read(), memory_write(2, COPIED), memory_read(3)], RESOURCE_MAP, approvals_for("task-a"))
+    r6 = [f for f in findings if f["rule_id"] == "R6-pci-derived-copy-access"][0]
+    assert r6["approval_status"] == "unapproved"
+    assert r6 in actionable_findings(findings)

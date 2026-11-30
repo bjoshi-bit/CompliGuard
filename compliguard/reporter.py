@@ -21,7 +21,11 @@ from .rule import FINDING_KEYS
 SCHEMA_VERSION = "compliguard-decisions/v1"
 RULESET_VERSION = "v0.8"
 DECISION_VALUES = ("", "cleared", "investigate", "incident")
-ACTIONABLE_RULES = ("R1-declared-scope-access", "R4-post-read-data-copy")
+ACTIONABLE_RULES = (
+    "R1-declared-scope-access",
+    "R4-post-read-data-copy",
+    "R6-pci-derived-copy-access",
+)
 
 
 def utc_now_iso() -> str:

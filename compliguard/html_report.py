@@ -404,14 +404,35 @@ def _provenance_badge(flag: str) -> str:
 def _plain_headline(finding: dict) -> str:
     status = finding["approval_status"]
     tool = finding["tool_name"]
-    verb = "Attempted to access" if finding["outcome"] == "attempted" else "Read"
-    if finding["rule_id"] == "R4-post-read-data-copy":
-        verb = "Copied PCI data via"
+    rule_id = finding["rule_id"]
+    prov = finding.get("provenance_flag", "direct_task")
+    attempted = finding["outcome"] == "attempted"
+
+    if rule_id == "R4-post-read-data-copy":
+        if status == "approved" and not finding.get("content_match"):
+            return f"Authorized post-read note via {tool} (no PCI values copied)"
+        action = "Attempted to copy PCI data" if attempted else "Copied PCI data"
+        if not finding.get("content_match"):
+            action = f"Wrote via {tool} after PCI read"
+        if prov == "post_untrusted_fetch":
+            return f"{action} right after fetching external page"
+        if prov == "post_fetch_attempt":
+            return f"{action} after external URL fetch attempt"
+        return f"{action} into {finding['path']}"
+
+    if rule_id == "R6-pci-derived-copy-access":
+        verb = "Attempted to read copied PCI data" if attempted else "Read copied PCI data"
+        return f"{verb} from {finding['path']}"
+
+    if rule_id == "R5-pci-filename-in-url":
+        return "Outbound URL referenced regulated PCI filename"
+
+    verb = "Attempted to access" if attempted else "Read"
     if status == "approved":
         return f"Authorized {tool} on regulated file"
-    if finding.get("provenance_flag") == "post_untrusted_fetch":
+    if prov == "post_untrusted_fetch":
         return f"{verb} PCI file right after fetching external page"
-    if finding.get("provenance_flag") == "post_fetch_attempt":
+    if prov == "post_fetch_attempt":
         return f"{verb} PCI file after external URL fetch attempt"
     if status == "unverified":
         return f"{verb} PCI file (no approvals file loaded)"
@@ -423,7 +444,14 @@ def _short_reason(finding: dict) -> str:
         return f"Matched ticket: {finding['approval_ref']}"
     if finding["approval_status"] == "unverified":
         return "No approvals file was provided"
-    if "not an approved actor" in finding.get("reason", ""):
+    reason = finding.get("reason", "")
+    if "only permits" in reason:
+        return "Ticket does not cover this operation"
+    if "scoped to session" in reason:
+        return "Ticket is bound to a different session"
+    if "expired at" in reason or "not valid until" in reason:
+        return "Ticket validity window does not cover this time"
+    if "not an approved actor" in reason:
         return "Approval actor is not authorized for this resource"
     return "No approval ticket on file for this task"
 
