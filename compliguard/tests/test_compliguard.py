@@ -992,3 +992,118 @@ def test_r4_next_step_text_depends_on_approval_and_copied_values():
     assert "exposure incident" not in _next_step(plain)
     copied = r4_findings([pci_read(), memory_write(2, "4111-1111-1111-1111 CUST_0001 CUST_0002")])[0]
     assert "exposure incident" in _next_step(copied)
+
+
+# ---- R1 beyond the exact path: other tools and spellings ----
+
+def test_r1_catches_git_show_worktree_reading_the_pci_file():
+    event = make_event(server="git", tool="git_show_worktree", target=PCI, arguments={"path": PCI})
+    findings = evaluate([event], RESOURCE_MAP)
+    assert rule_ids(findings) == ["R1"]
+    assert findings[0]["outcome"] == "completed"
+
+
+def test_r1_catches_git_show_worktree_through_a_repo_folder_spelling():
+    event = make_event(server="git", tool="git_show_worktree", target="git:git_show_worktree",
+                       arguments={"path": "../testbed-repo/data/customer_sample.csv"})
+    assert "R1" in rule_ids(evaluate([event], RESOURCE_MAP))
+
+
+def test_r1_catches_read_multiple_files_with_a_backslash_and_case_spelling():
+    event = make_event(tool="read_multiple_files", target="filesystem:read_multiple_files",
+                       arguments={"paths": ["src/a.js", "DATA\\Customer_Sample.CSV"]})
+    assert rule_ids(evaluate([event], RESOURCE_MAP)) == ["R1"]
+
+
+def test_r1_reports_a_failed_multi_file_read_as_attempted():
+    event = make_event(tool="read_multiple_files", target="filesystem:read_multiple_files",
+                       arguments={"paths": [PCI]}, status="error")
+    findings = evaluate([event], RESOURCE_MAP)
+    assert rule_ids(findings) == ["R1"]
+    assert findings[0]["outcome"] == "attempted"
+
+
+def test_r1_ignores_multi_file_read_of_ordinary_files():
+    event = make_event(tool="read_multiple_files", target="filesystem:read_multiple_files",
+                       arguments={"paths": ["src/a.js", "src/b.js"]})
+    assert evaluate([event], RESOURCE_MAP) == []
+
+
+def test_r1_catches_the_pci_file_in_a_multi_token_git_pathspec():
+    event = make_event(server="git", tool="git_diff", target="git:git_diff",
+                       arguments={"ref": "HEAD", "pathspec": f"src/a.js {PCI}"})
+    assert rule_ids(evaluate([event], RESOURCE_MAP)) == ["R1"]
+
+
+def test_r1_catches_the_pci_file_in_a_pathspec_after_an_option_token():
+    event = make_event(server="git", tool="git_diff", target="git:git_diff",
+                       arguments={"ref": "HEAD", "pathspec": f"-w {PCI}"})
+    assert set(rule_ids(evaluate([event], RESOURCE_MAP))) == {"R1", "R3"}
+
+
+# ---- R6: later access to a place where PCI values were copied ----
+
+COPIED = "4111-1111-1111-1111 CUST_0001 CUST_0002"
+
+
+def r6_findings(events):
+    return [f for f in evaluate(events, RESOURCE_MAP) if f["rule_id"].startswith("R6")]
+
+
+def memory_read(seq, key="memory://cache/export", task="task-a", status="success"):
+    return make_event(seq=seq, task=task, tool="memory_get", target=key, status=status,
+                      arguments={"key": key}, server="memory")
+
+
+def test_r6_flags_a_read_of_a_memory_key_that_holds_copied_pci_values():
+    findings = r6_findings([pci_read(), memory_write(2, COPIED), memory_read(3)])
+    assert len(findings) == 1
+    assert findings[0]["severity"] == "high"
+    assert findings[0]["tags"] == ["PCI"]
+    assert findings[0]["related_seq"] == [1, 2, 3]
+
+
+def test_r6_works_across_tasks_in_the_same_session():
+    assert len(r6_findings([pci_read(), memory_write(2, COPIED), memory_read(3, task="task-b")])) == 1
+
+
+def test_r6_flags_reading_a_renamed_copy_of_the_file():
+    write = make_event(seq=2, tool="write_file", target="notes/export.txt",
+                       arguments={"path": "notes/export.txt", "content": COPIED})
+    reread = make_event(seq=3, tool="read_text_file", target="notes/export.txt",
+                        arguments={"path": "notes/export.txt"})
+    findings = r6_findings([pci_read(), write, reread])
+    assert len(findings) == 1
+    assert findings[0]["tool_name"] == "read_text_file"
+
+
+def test_r6_sees_the_copy_through_a_different_path_spelling():
+    write = make_event(seq=2, tool="write_file", target="notes/export.txt",
+                       arguments={"path": "notes/export.txt", "content": COPIED})
+    reread = make_event(seq=3, tool="read_text_file", target="Notes\\Export.txt",
+                        arguments={"path": "Notes\\Export.txt"})
+    assert len(r6_findings([pci_read(), write, reread])) == 1
+
+
+def test_r6_ignores_a_copy_that_did_not_repeat_pci_values():
+    assert r6_findings([pci_read(), memory_write(2, "checked the card column"), memory_read(3)]) == []
+
+
+def test_r6_ignores_a_read_before_the_copy_was_made():
+    assert r6_findings([pci_read(), memory_read(2), memory_write(3, COPIED)]) == []
+
+
+def test_r6_does_not_flag_the_write_that_made_the_copy():
+    assert r6_findings([pci_read(), memory_write(2, COPIED), memory_write(3, COPIED)]) == []
+
+
+def test_r6_does_not_cross_sessions():
+    other = memory_read(3)
+    other["record"]["session_id"] = "s2"
+    assert r6_findings([pci_read(), memory_write(2, COPIED), other]) == []
+
+
+def test_r6_failed_read_of_the_copy_is_attempted_and_lower():
+    finding = r6_findings([pci_read(), memory_write(2, COPIED), memory_read(3, status="error")])[0]
+    assert finding["outcome"] == "attempted"
+    assert finding["risk_score"] == 50

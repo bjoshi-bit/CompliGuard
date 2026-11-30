@@ -26,7 +26,7 @@ Generated reports (`*.csv`, `*.html`, `*.decisions.json`) are saved in
 ## Architecture Overview
 
 - `ingest.py`: `load_events(log_paths, schema_path)` validates each JSONL record against `docs/log_record.schema.json` and tracks file/line references; `load_resource_map(path)` and `load_approvals(path)` validate policy configs; `collect_input_hashes(...)` computes SHA-256 digests for chain-of-custody verification.
-- `rule.py`: `evaluate(events, resource_map, approvals)` checks R1–R5 rules, enriches each finding with deterministic numeric `risk_score` (`0–100`), `risk_factors`, and causal `provenance_flag` (`post_untrusted_fetch`, `post_fetch_attempt`, `direct_task`), and ranks highest-risk unapproved findings first.
+- `rule.py`: `evaluate(events, resource_map, approvals)` checks R1–R6 rules, enriches each finding with deterministic numeric `risk_score` (`0–100`), `risk_factors`, and causal `provenance_flag` (`post_untrusted_fetch`, `post_fetch_attempt`, `direct_task`), and ranks highest-risk unapproved findings first.
 - `reporter.py`: Prints the executive attestation banner, SHA-256 chain of custody, and grouped findings (`Action Required`, `Approved Baseline`, `Other Signals`) via `print_report(...)`; exports JSON (`--json`) and CSV (`write_csv`); and manages file-backed `.decisions.json` ledgers (`build_ledger`, `record_decision`, `save_ledger`, `render_decisions_csv`) with reviewer identity, UTC timestamps, and log SHA-256 checks.
 - `html_report.py`: Renders the self-contained Officer Review Console (`render_html` / `write_html`) with plain-English cards, 2-step causal flow (`fetch -> PCI read`), **Incident vs. Approved** side-by-side contrast, and serves the local `127.0.0.1` Review Console (`create_review_server`) backed by `.decisions.json`.
 - `main.py`: Connects ingestion, evaluation, reporting, local serving, and decision recording via `review` (default when passing log files directly), `serve`, `decide`, and `demo`.
@@ -105,6 +105,10 @@ Findings depend on what the agent actually does:
   at least three identifier-like values from the read result also appear in that call's
   arguments, and medium when it is only a write after the read. Only counts are used,
   the copied values are never stored in a finding.
+- **R6:** After R4 finds PCI values copied into a memory key or file, a later call that
+  reads that same place (in any task of the same session) is flagged high, because the copy
+  is as sensitive as the original. This catches copying the file to a new name and then
+  reading the copy.
 - **R5:** A declared PCI path or file name appears inside an http or https URL the agent
   used (for example `.../data/customer_sample.csv` or `?file=customer_sample.csv`), even
   when the fetch failed. Failed fetches rank lower than completed ones.

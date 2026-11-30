@@ -209,6 +209,7 @@ NEXT_STEPS = {
     "R1-declared-scope-access": "Check the approval record for this task and declared resource.",
     "R2-out-of-scope-path": "Review the resolved path, task scope, and logged outcome to determine whether access completed.",
     "R3-option-shaped-argument": "Review the original argument in the cited log and whether Git interpreted it as an option.",
+    "R6-pci-derived-copy-access": "Find who or what read the copy and whether it left the environment. Treat the copy as PCI data.",
     "R5-pci-filename-in-url": "Check whether the agent was told to use this URL and whether the request sent or probed PCI data.",
     "R4-post-read-data-copy": "Inspect the downstream write target and treat unapproved PCI data copying as an exposure incident.",
 }

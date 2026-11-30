@@ -211,6 +211,9 @@ def score_finding(rule_id, outcome, approval_status, provenance_flag, severity="
         else:
             score = 80 if outcome == "completed" else 55
             factors.append(f"{approval_status}_pci_access")
+    elif rule_id == "R6-pci-derived-copy-access":
+        score = 75 if outcome == "completed" else 50
+        factors.append("access_to_pci_copy")
     elif rule_id == "R5-pci-filename-in-url":
         score = 70 if outcome == "completed" else 45
         factors.append("pci_name_in_url")
@@ -380,6 +383,31 @@ def git_init_outside_repo(record):
     return raw
 
 
+
+WRITE_TOOLS = {"memory_set", "write_file", "edit_file"}
+
+
+def copy_key(value):
+    # one comparable form for a file path or a memory key, so a copy can be found again
+    if not isinstance(value, str) or not value.strip():
+        return None
+    if value.lower().startswith("memory://"):
+        return value.strip().casefold()
+    return normalize(value).casefold() if is_path(value) else None
+
+
+def derived_copy_touch(record, derived):
+    # R6: a later call that reads a place where PCI values were copied to
+    if record["tool_name"] in WRITE_TOOLS:
+        return None
+    arguments = record.get("arguments") or {}
+    names = [record["target_resource"]] + argument_paths(arguments)
+    for name in names:
+        found = derived.get((record["session_id"], copy_key(name)))
+        if found is not None and found["seq"] < record["seq"]:
+            return found
+    return None
+
 def evaluate(events, resource_map, approvals=None):
     """Check each event against the review rules and return the findings.
 
@@ -403,7 +431,8 @@ def evaluate(events, resource_map, approvals=None):
                 "items": distinctive_items(rec.get("result_summary")),
             })
 
-    for event in events:
+    derived = {}
+    for event in sorted(events, key=lambda e: (e["record"]["session_id"], e["record"]["seq"])):
         record = event["record"]
         target = record["target_resource"]
         arguments = record.get("arguments") or {}
@@ -499,6 +528,22 @@ def evaluate(events, resource_map, approvals=None):
                 related_seq=related_seq,
             ))
 
+        # R6: a later call touches a place where PCI values were copied earlier.
+        copy = derived_copy_touch(record, derived)
+        if copy is not None:
+            findings.append(make_finding(
+                event,
+                "R6-pci-derived-copy-access",
+                "high",
+                f"{record['tool_name']} touches {copy['place']}, where PCI values from "
+                f"{copy['source']} were copied at seq {copy['seq']} (logged result: "
+                f"{record['result_status']}). The copy is as sensitive as the original.",
+                copy["tags"],
+                provenance_flag=prov_flag,
+                provenance_ref=prov_ref,
+                related_seq=sorted({copy["source_seq"], copy["seq"], record["seq"]}),
+            ))
+
         # R4: after a PCI read in the same task, a copy tool is called, or any call
         # carries identifier-like values taken from the read result.
         reads = [r for r in pci_reads.get((record["session_id"], record["task_id"]), [])
@@ -518,6 +563,14 @@ def evaluate(events, resource_map, approvals=None):
                     status, reference = "unverified", ""
                 else:
                     status, reference = "unapproved", ""
+                if matched_content and record["result_status"] == "success":
+                    for place in [record["target_resource"]] + argument_paths(arguments):
+                        key = copy_key(place)
+                        if key is not None:
+                            derived.setdefault((record["session_id"], key), {
+                                "seq": record["seq"], "place": place, "source": source["path"],
+                                "source_seq": source["seq"], "tags": source["tags"],
+                            })
                 findings.append(make_finding(
                     event,
                     "R4-post-read-data-copy",
