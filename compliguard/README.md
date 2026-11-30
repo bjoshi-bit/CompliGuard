@@ -54,6 +54,18 @@ Based on Deliverables 2 & 3 feedback, PoC v0.8 hardens the operator and complian
 - **File-Backed Decisions & Integrity (`ingest.py`, `reporter.py`, `html_report.py`):** Replaced browser-only `localStorage` as the system of record with `.decisions.json` ledgers capturing `reviewer`, UTC timestamps, and input log `SHA-256` digests (warning if logs change after review).
 - **Simplified Officer Review Console (`html_report.py`):** Streamlined into a 3-number summary, plain-English headlines, collapsible technical evidence, one-click decision buttons (`Clear`, `Investigate`, `Mark Incident`), an **Incident vs. Approved** contrast tab, and a **Details & Audit Trail** tab with SHA-256 custody and *"What We Catch, What We Miss, What Is Next"*.
 
+### Deliverables 2 & 3 Feedback-to-Change Table
+
+| Feedback Concept | High-Level Change in v0.8 | Impact |
+|---|---|---|
+| Caught the read, missed the leak into agent memory | Track downstream data copying after sensitive file reads without exposing raw cardholder data | Catches unauthorized row exports across live runs while letting clean confirmation notes pass |
+| Copied sensitive data could be reused later unnoticed | Follow confirmed copies across memory and renamed files to flag subsequent reads | Treats later reads of copied sensitive data as active attestation holds |
+| Outbound web requests could leak sensitive filenames | Monitor outbound URLs for protected file names, even when requests fail | Surfaces external probing and URL leakage attempts for review |
+| Option flags and path errors created noise or missed tool paths | Narrow Git option checks, cover repository initialization paths, and lower failed-attempt risk | Cuts benign-text false alarms while keeping genuine traversal and option threats high risk |
+| Task-only approval tickets could be replayed across runs or actions | Bind tickets to a specific session, allowed action type, active time window, and approver | Prevents stale or cross-session ticket reuse on new agent runs |
+| Flat findings lacked priority and attack context | Add a deterministic 0–100 risk score and prior-fetch provenance lineage | Ranks post-fetch leaks above approved baseline checks for faster officer triage |
+| Browser-only sign-off lacked attribution, tamper checks, and clarity | Persist officer decisions to disk with reviewer IDs, timestamps, log hashes, and a simpler UI | Provides a tamper-evident audit trail, Incident vs. Approved contrast, and 153 passing tests |
+
 ## Review a new ADOP run
 
 The workflow is: run ADOP, collect its exported logs, then run CompliGuard to
