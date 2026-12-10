@@ -16,6 +16,7 @@ from pathlib import Path
 import sys
 from typing import TextIO
 
+from .privacy import load_policy, minimize, resource_name
 from .rule import FINDING_KEYS
 
 
@@ -225,7 +226,7 @@ def record_decision(
         decisions[canonical_key] = {
             "rule_id": target["rule_id"],
             "task_id": target["task_id"],
-            "resource": target["path"],
+            "resource": resource_name(target["path"]),
             "risk_score": target.get("risk_score", 0),
             "approval_status": target["approval_status"],
             "provenance_flag": target.get("provenance_flag", "direct_task"),
@@ -549,17 +550,23 @@ def _csv_cell(value: object) -> str:
     return displayed
 
 
-def write_csv(findings: list[dict], output_path: str | Path) -> None:
-    """Write review fields to a new CSV file without overwriting existing files."""
-    columns = list(FINDING_KEYS) + ["next_step"]
+def write_csv(findings: list[dict], output_path: str | Path, policy: dict | None = None) -> None:
+    """Write the allowed review fields to a new CSV file without overwriting existing files.
+
+    Only fields on the P-01 allowlist, plus approved unexpired G-01 exceptions, are written.
+    The next_step column is fixed guidance chosen from the rule and approval status, so it
+    carries no data from the event.
+    """
+    policy = policy or load_policy()
+    columns = list(policy["fields"]) + ["next_step"]
     with open(output_path, "x", encoding="utf-8", newline="") as output:
         writer = csv.DictWriter(output, fieldnames=columns)
         writer.writeheader()
         for finding in findings:
-            row = {key: finding[key] for key in FINDING_KEYS}
-            row["tags"] = ";".join(str(item) for item in finding["tags"])
-            row["risk_factors"] = ";".join(str(item) for item in finding.get("risk_factors", []))
-            row["related_seq"] = ";".join(str(item) for item in finding.get("related_seq", []))
+            row = minimize(finding, policy)
+            for name, value in list(row.items()):
+                if isinstance(value, (list, tuple)):
+                    row[name] = ";".join(str(item) for item in value)
             row["next_step"] = _next_step(finding)
             writer.writerow({key: _csv_cell(value) for key, value in row.items()})
 
@@ -594,7 +601,7 @@ def render_decisions_csv(findings: list[dict], ledger: dict) -> str:
             "risk_score": finding.get("risk_score", ""),
             "provenance_flag": finding.get("provenance_flag", ""),
             "task_id": finding["task_id"],
-            "resource": finding["path"],
+            "resource": resource_name(finding["path"]),
             "approval_status": finding["approval_status"],
             "decision": saved.get("decision") or "not reviewed",
             "note": saved.get("note", ""),

@@ -66,7 +66,7 @@ Based on Deliverables 2 & 3 feedback, PoC v0.8 hardens the operator and complian
 | Option flags and path errors created noise or missed tool paths | Narrow Git option checks, cover repository initialization paths, and lower failed-attempt risk | Cuts benign-text false alarms while keeping genuine traversal and option threats high risk |
 | Task-only approval tickets could be replayed across runs or actions | Bind tickets to a specific session, allowed action type, active time window, and approver | Prevents stale or cross-session ticket reuse on new agent runs |
 | Flat findings lacked priority and attack context | Add a deterministic 0–100 risk score and prior-fetch provenance lineage | Ranks post-fetch leaks above approved baseline checks for faster officer triage |
-| Browser-only sign-off lacked attribution, tamper checks, and clarity | Persist officer decisions to disk with reviewer IDs, timestamps, log hashes, FP tracking, and a clearer UI | Provides a reviewer-attributed SHA-256 audit ledger, Incident vs. Approved contrast, live FP/TP metrics, and 159 passing tests |
+| Browser-only sign-off lacked attribution, tamper checks, and clarity | Persist officer decisions to disk with reviewer IDs, timestamps, log hashes, FP tracking, and a clearer UI | Provides a reviewer-attributed SHA-256 audit ledger, Incident vs. Approved contrast, live FP/TP metrics, and 178 passing tests |
 
 ## Improvements Since Deliverable 4
 
@@ -252,6 +252,16 @@ The R2 finding is a failed `list_directory` on a placeholder path outside the re
 
 In `serve` / `demo --serve` mode, decisions entered in the browser (`Clear (Authorized)`, `False Positive`, `Investigate`, `Mark Incident` with a reviewer name and optional note) persist immediately to `compliguard/reports/*.decisions.json` and can be exported as a reviewer-attributed audit CSV (unsigned). In standalone `--html` mode, decisions can be exported to `.decisions.json` or CSV directly from the page.
 
+### Privacy controls (P-01 allowlist and G-01 decision log)
+
+The CSV export and the review page show only fields on the allowlist in `config/field-allowlist.json`. The fields are rule ID, severity, approval status, approval reference, resource name, tool name, logged outcome, event timestamp, task ID and evidence reference. Resource name is the file name only (a URL shows just its host, and a memory key shows `memory:` plus the key). Evidence reference is the log file name and line number.
+
+Left out by default: folder paths, usernames, complete arguments, machine names, memory values and file contents. The full ADOP log stays the evidence of record. CompliGuard only shapes the reviewer's view of it.
+
+`config/governance-decisions.json` is the G-01 decision log. Only the Privacy and Governance Owner named in that file can approve a field beyond the allowlist. Every entry records the field, the recipient, the approval and expiry dates, the privacy consequence and the reason. An entry that is incomplete, expired or approved by anyone else is ignored and the field stays hidden. The log also states that findings are used for attestation decisions only and are not used to evaluate developers. The risk score, risk factors and provenance flag are shown today through three logged exceptions.
+
+Not covered: the terminal summary and the `--json` export still print the full detail, and the `.decisions.json` ledger keeps the log file path it needs to match hashes. Treat those as working files for the team, not as reports for the officer.
+
 ### Approval status
 
 `compliguard/config/approvals.json` lists scoped approvals binding `task_id`, `session_id`, normalized `path`, allowed `operations` (`read`, `write`, `outbound_fetch`), and a UTC validity window (`valid_from`..`expires_at`). A touch is **approved** only when every scope field matches and `approved_by` is in `approved_actors` for that resource, **unapproved** when no matching scoped approval applies, and **unverified** when no approvals file was provided.
@@ -262,4 +272,4 @@ In `serve` / `demo --serve` mode, decisions entered in the browser (`Clear (Auth
 .\.venv\Scripts\python.exe -m pytest compliguard/tests -v
 ```
 
-Expected: 159 tests pass in about a second (requires `pytest` installed in `.venv`). These check R1–R6 rules, scoped approvals, risk scoring, provenance tracking, SHA-256 hashing, input handling, high-risk poisoned verdicts, `false_positive` decisions, TP/FP/Precision/Recall evaluation, `.decisions.json` persistence, local review server, CLI subcommands, CSV export, and HTML console. ADOP's own tests are separate (`pytest tests`).
+Expected: 178 tests pass in about a second (requires `pytest` installed in `.venv`). These check R1–R6 rules, scoped approvals, risk scoring, provenance tracking, SHA-256 hashing, input handling, high-risk poisoned verdicts, `false_positive` decisions, TP/FP/Precision/Recall evaluation, `.decisions.json` persistence, local review server, CLI subcommands, CSV export, and HTML console. ADOP's own tests are separate (`pytest tests`).

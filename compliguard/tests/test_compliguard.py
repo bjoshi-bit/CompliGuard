@@ -528,7 +528,7 @@ def test_csv_has_the_review_columns_and_one_row_per_finding(tmp_path):
     write_csv(findings, out)
     rows = list(csv.DictReader(out.open(encoding="utf-8")))
     assert len(rows) == 2
-    assert {"rule_id", "approval_status", "approval_ref", "task_id", "source_file", "line", "next_step"} <= set(rows[0])
+    assert {"rule_id", "approval_status", "approval_ref", "task_id", "resource_name", "evidence_ref", "next_step"} <= set(rows[0])
     assert [r["approval_status"] for r in rows] == ["unapproved", "approved"]
 
 
@@ -553,7 +553,7 @@ def test_csv_cells_that_look_like_formulas_are_neutralised(tmp_path):
     out = tmp_path / "f.csv"
     write_csv(findings_for(event), out)
     for row in csv.DictReader(out.open(encoding="utf-8")):
-        assert not row["path"].startswith("=")
+        assert not row["resource_name"].startswith("=")
 
 
 # ---------------------------------------------------------------- HTML review page
@@ -1372,3 +1372,191 @@ def test_readme_does_not_overclaim_signed_csv_or_tamper_evidence():
     readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
     assert "tamper-evident" not in readme.lower()
     assert "signed audit csv" not in readme.lower()
+
+
+
+# ---------------------------------------------------------------- G1 field allowlist and G2 decision log
+
+import datetime as _dt
+import json as _json
+from compliguard import privacy
+from compliguard.privacy import PolicyError, load_policy, minimize, resource_name
+
+BASE_ALLOWLIST = {
+    "policy_id": "P-01",
+    "fields": list(privacy.BASE_FIELDS),
+}
+
+
+def decision_entry(**overrides):
+    entry = {
+        "id": "G01-T1",
+        "field": "risk_score",
+        "recipient": "Compliance Officer",
+        "approved_by": "Owner One",
+        "approved_on": "2026-12-01",
+        "expires_on": "2027-06-30",
+        "privacy_consequence": "A derived number with no personal data.",
+        "reason": "Officer needs to rank findings.",
+        "status": "approved",
+    }
+    entry.update(overrides)
+    return entry
+
+
+def policy_with(tmp_path, *entries, today=_dt.date(2026, 12, 10), owner="Owner One"):
+    allowlist = tmp_path / "allow.json"
+    decisions = tmp_path / "dec.json"
+    allowlist.write_text(_json.dumps(BASE_ALLOWLIST), encoding="utf-8")
+    decisions.write_text(_json.dumps({"owner_name": owner, "decisions": list(entries)}), encoding="utf-8")
+    return load_policy(allowlist, decisions, today=today)
+
+
+def test_base_policy_has_exactly_the_p01_fields(tmp_path):
+    policy = policy_with(tmp_path)
+    assert policy["fields"] == [
+        "rule_id", "severity", "approval_status", "approval_ref", "resource_name",
+        "tool_name", "outcome", "timestamp", "task_id", "evidence_ref",
+    ]
+
+
+def test_default_config_files_load_and_every_exception_is_valid():
+    policy = load_policy(today=_dt.date(2026, 12, 10))
+    assert policy["rejected"] == []
+    assert {"risk_score", "risk_factors", "provenance_flag"} <= set(policy["fields"])
+    assert "path" not in policy["fields"] and "reason" not in policy["fields"]
+
+
+def test_resource_name_drops_folders_hosts_paths_and_query_strings():
+    assert resource_name("data/customer_sample.csv") == "customer_sample.csv"
+    assert resource_name("C:\\Users\\alex\\repo\\data\\customer_sample.csv") == "customer_sample.csv"
+    assert resource_name("/home/alex/testbed-repo/data/x.csv") == "x.csv"
+    assert resource_name("https://example.com/a/b?token=SECRET123") == "example.com"
+    assert resource_name("memory://cache/customer_export") == "memory:customer_export"
+
+
+def test_minimize_keeps_only_allowed_fields_and_hides_the_path(tmp_path):
+    finding = findings_for(make_event(target="/home/alex/testbed-repo/data/customer_sample.csv"))[0]
+    row = minimize(finding, policy_with(tmp_path))
+    assert set(row) == set(privacy.BASE_FIELDS)
+    assert row["resource_name"] == "customer_sample.csv"
+    assert "alex" not in _json.dumps(row)
+
+
+def test_csv_header_matches_the_allowlist_plus_next_step(tmp_path):
+    policy = policy_with(tmp_path)
+    out = tmp_path / "f.csv"
+    write_csv(findings_for(make_event()), out, policy=policy)
+    header = out.read_text(encoding="utf-8").splitlines()[0].split(",")
+    assert header == policy["fields"] + ["next_step"]
+
+
+def test_csv_leaves_out_paths_arguments_usernames_and_memory_values(tmp_path):
+    record = make_record(target="/home/alex/testbed-repo/data/customer_sample.csv")
+    record["arguments"] = {"path": record["target_resource"], "value": "CARD-4111-1111-1111-1111"}
+    record["result_summary"] = "customer_id,last4 1,4242"
+    event = {"record": record, "source_file": "C:\\Users\\alex\\logs\\run.jsonl", "line": 7}
+    out = tmp_path / "f.csv"
+    write_csv(evaluate([event], RESOURCE_MAP), out, policy=policy_with(tmp_path))
+    text = out.read_text(encoding="utf-8")
+    for leaked in ("alex", "/home", "Users", "4111", "4242", "testbed-repo"):
+        assert leaked not in text
+    assert "run.jsonl:7" in text
+
+
+def test_csv_adds_an_exception_field_only_while_it_is_approved(tmp_path):
+    out = tmp_path / "with.csv"
+    write_csv(findings_for(make_event()), out, policy=policy_with(tmp_path, decision_entry()))
+    assert "risk_score" in out.read_text(encoding="utf-8").splitlines()[0].split(",")
+
+
+def test_exception_without_every_g01_field_is_rejected(tmp_path):
+    for missing in ("recipient", "expires_on", "privacy_consequence", "reason", "approved_by"):
+        policy = policy_with(tmp_path, decision_entry(**{missing: ""}))
+        assert "risk_score" not in policy["fields"], missing
+        assert policy["rejected"][0]["why"] == f"missing {missing}"
+
+
+def test_expired_exception_is_rejected(tmp_path):
+    policy = policy_with(tmp_path, decision_entry(expires_on="2026-12-09"))
+    assert "risk_score" not in policy["fields"]
+    assert policy["rejected"][0]["why"] == "expired"
+
+
+def test_exception_on_its_last_valid_day_still_counts(tmp_path):
+    assert "risk_score" in policy_with(tmp_path, decision_entry(expires_on="2026-12-10"))["fields"]
+
+
+def test_only_the_governance_owner_can_approve_an_exception(tmp_path):
+    policy = policy_with(tmp_path, decision_entry(approved_by="Someone Else"))
+    assert "risk_score" not in policy["fields"]
+    assert "Privacy and Governance Owner" in policy["rejected"][0]["why"]
+
+
+def test_exception_must_have_approved_status_and_valid_dates(tmp_path):
+    assert "risk_score" not in policy_with(tmp_path, decision_entry(status="requested"))["fields"]
+    assert "risk_score" not in policy_with(tmp_path, decision_entry(expires_on="next year"))["fields"]
+    assert "risk_score" not in policy_with(tmp_path, decision_entry(approved_on="2027-01-01"))["fields"]
+
+
+def test_exception_for_an_unknown_or_already_shown_field_is_rejected(tmp_path):
+    assert policy_with(tmp_path, decision_entry(field="made_up"))["rejected"][0]["why"] == "unknown field"
+    assert policy_with(tmp_path, decision_entry(field="rule_id"))["rejected"][0]["why"] == "field is already shown"
+
+
+def test_allowlist_naming_an_unknown_field_is_an_error(tmp_path):
+    allowlist = tmp_path / "bad.json"
+    allowlist.write_text(_json.dumps({"fields": ["rule_id", "nonsense"]}), encoding="utf-8")
+    with pytest.raises(PolicyError):
+        load_policy(allowlist, tmp_path / "none.json")
+
+
+def test_missing_allowlist_falls_back_to_the_strict_base_list(tmp_path):
+    policy = load_policy(tmp_path / "missing.json", tmp_path / "also-missing.json")
+    assert policy["fields"] == list(privacy.BASE_FIELDS)
+
+
+def test_decision_log_carries_the_use_statement(tmp_path):
+    assert "not used to evaluate developers" in policy_with(tmp_path)["use_statement"]
+    assert "not used to evaluate developers" in load_policy()["use_statement"]
+
+
+def test_html_hides_paths_logs_urls_and_full_reason_text(tmp_path):
+    fetch_ev = make_event(seq=1, task="pci-03", server="fetch", tool="fetch",
+                          target="https://intranet.example/secret/path?token=ABC",
+                          arguments={"url": "https://intranet.example/secret/path?token=ABC"})
+    read_ev = make_event(seq=2, task="pci-03", target="/home/alex/testbed-repo/data/customer_sample.csv")
+    for event in (fetch_ev, read_ev):
+        event["source_file"] = "C:\\Users\\alex\\logs\\run.jsonl"
+    findings = evaluate([fetch_ev, read_ev], RESOURCE_MAP, {"approvals": []})
+    hashes = {"logs": [{"path": "C:\\Users\\alex\\logs\\run.jsonl", "sha256": "ab" * 32}],
+              "resource_map": None, "approvals": None}
+    out = tmp_path / "r.html"
+    write_html(findings, out, log_paths=["x"], event_count=2, session_count=1, approvals_used=True,
+               input_hashes=hashes, policy=policy_with(tmp_path))
+    page = out.read_text(encoding="utf-8")
+    for leaked in ("alex", "/home/", "Users", "token=ABC", "/secret/path", "testbed-repo"):
+        assert leaked not in page, leaked
+    assert "customer_sample.csv" in page and "run.jsonl:" in page
+    assert "not used to evaluate developers" in page
+
+
+def test_html_hides_risk_score_without_its_exception(tmp_path):
+    findings = findings_for(make_event(task="bad"))
+    shown = tmp_path / "shown.html"
+    hidden = tmp_path / "hidden.html"
+    write_html(findings, shown, log_paths=[], event_count=1, session_count=1, approvals_used=True,
+               policy=policy_with(tmp_path, decision_entry()))
+    write_html(findings, hidden, log_paths=[], event_count=1, session_count=1, approvals_used=True,
+               policy=policy_with(tmp_path))
+    assert "Risk " in shown.read_text(encoding="utf-8")
+    assert "/100" not in hidden.read_text(encoding="utf-8").split("<main>")[1].split("window.__COMPLIGUARD__")[0]
+
+
+def test_decision_ledger_and_decisions_csv_store_resource_name_not_path():
+    findings = evaluate([make_event(seq=1, task="bad", target="/home/alex/testbed-repo/data/customer_sample.csv")],
+                        RESOURCE_MAP, {"approvals": []})
+    ledger = build_ledger(findings)
+    record_decision(ledger, findings, key="s1/1", decision="cleared", reviewer="Officer A")
+    assert list(ledger["decisions"].values())[0]["resource"] == "customer_sample.csv"
+    assert "alex" not in render_decisions_csv(findings, ledger)
