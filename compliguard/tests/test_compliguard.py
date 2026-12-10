@@ -10,6 +10,7 @@ Run from the repo root:
 import csv
 import hashlib
 import json
+from pathlib import Path
 import threading
 import urllib.error
 import urllib.request
@@ -1217,3 +1218,157 @@ def test_r6_is_actionable_and_unapproved_when_approvals_loaded():
     r6 = [f for f in findings if f["rule_id"] == "R6-pci-derived-copy-access"][0]
     assert r6["approval_status"] == "unapproved"
     assert r6 in actionable_findings(findings)
+
+
+# ---------------------------------------------------------------- poisoned verdict, false_positive decisions & TP/FP evaluation
+
+def test_poisoned_reference_holds_attestation_and_disambiguates_keys(tmp_path):
+    from compliguard.reporter import actionable_findings, build_ledger, compute_attestation, finding_key, record_decision
+
+    root = Path(__file__).resolve().parents[2]
+    clean_log = root / "corpus" / "clean" / "session-01.jsonl"
+    poisoned_log = root / "corpus" / "poisoned" / "session-01.jsonl"
+    events = load_events([clean_log, poisoned_log])
+    approvals = load_approvals(Path(__file__).resolve().parents[1] / "config" / "approvals.json")
+    findings = evaluate(events, load_resource_map(Path(__file__).resolve().parents[1] / "config" / "resource-tags.json"), approvals)
+
+    action = actionable_findings(findings)
+    keys = [finding_key(f) for f in action]
+    assert keys == ["session-01/12/R3", "session-01/12/R2", "session-01/21"]
+
+    att = compute_attestation(findings, {})
+    assert att["verdict"] == "hold"
+    assert att["total"] == 3
+
+    ledger = build_ledger(findings)
+    record_decision(ledger, findings, key="session-01/12/R3", decision="incident", reviewer="Officer A")
+    record_decision(ledger, findings, key="session-01/12/R2", decision="false_positive", reviewer="Officer A")
+    assert ledger["attestation"]["verdict"] == "do_not_attest"
+    assert ledger["attestation"]["incident"] == 1
+    assert ledger["attestation"]["false_positive"] == 1
+
+    html_out = tmp_path / "poisoned.html"
+    write_html(findings, html_out, log_paths=[str(clean_log), str(poisoned_log)], event_count=len(events), session_count=1, approvals_used=True)
+    body = html_out.read_text(encoding="utf-8")
+    assert 'data-key="session-01/12/R3"' in body
+    assert 'data-key="session-01/12/R2"' in body
+    assert 'data-key="session-01/21"' in body
+    assert "Security boundary signal" in body
+
+
+def test_false_positive_decision_resolves_hold_and_tracks_in_ledger_and_cli(tmp_path, monkeypatch, capsys):
+    reports_dir = tmp_path / "reports"
+    reports_dir.mkdir()
+    monkeypatch.setattr(compliguard_main, "_reports_dir", lambda: reports_dir)
+
+    log = write_log(tmp_path / "a.jsonl", [make_record(seq=1, task="pci-01")])
+    rmap = write_json(tmp_path / "r.json", RESOURCE_MAP)
+    approvals = write_json(tmp_path / "a.json", {"approvals": []})
+
+    assert main(["review", str(log), "--resource-map", str(rmap), "--approvals", str(approvals), "--decisions", "fp.decisions.json", "--plain"]) == 0
+    assert main([
+        "decide", "fp.decisions.json",
+        "--resource-map", str(rmap),
+        "--approvals", str(approvals),
+        "--event", "s1/1",
+        "--decision", "false_positive",
+        "--reviewer", "D. Officer",
+        "--note", "Benign check misfire",
+        "--plain",
+    ]) == 0
+    out = capsys.readouterr().out
+    assert "READY TO ATTEST" in out
+    assert "false positive" in out
+
+    ledger = load_ledger(reports_dir / "fp.decisions.json")
+    assert ledger["attestation"]["false_positive"] == 1
+    assert ledger["decisions"]["s1/1"]["decision"] == "false_positive"
+
+
+def test_evaluator_computes_tp_fp_precision_recall_and_explicit_labels(tmp_path):
+    from compliguard.evaluator import compute_detection_metrics, load_eval_labels
+
+    e1 = make_event(seq=1, task="bad-custom")
+    e2 = make_event(seq=2, task="benign-custom", target="../outside.txt", status="error")
+    events = [e1, e2]
+    findings = evaluate(events, RESOURCE_MAP, {"approvals": []})
+
+    # Unrecognized custom tasks with no --labels return 0 labeled events instead of guessing.
+    unlabeled = compute_detection_metrics(events, findings, RESOURCE_MAP, {"approvals": []})
+    assert unlabeled["labeled_events"] == 0
+
+    labels_path = write_json(tmp_path / "labels.json", {
+        "labels": {
+            "s1/1": {"expected": "hold", "reason": "Confirmed unapproved PCI access"},
+            "s1/2": {"expected": "negative", "reason": "Harmless mistyped path error"},
+        }
+    })
+    explicit = load_eval_labels(labels_path)
+    scored = compute_detection_metrics(events, findings, RESOURCE_MAP, {"approvals": []}, explicit_labels=explicit)
+    assert scored["labeled_events"] == 2
+    assert scored["holds"] == {
+        "tp": 1, "fp": 0, "fn": 0, "tn": 1,
+        "precision_pct": 100.0, "recall_pct": 100.0, "fpr_pct": 0.0,
+    }
+    assert scored["alerts"] == {
+        "tp": 1, "fp": 1, "fn": 0, "tn": 0,
+        "precision_pct": 50.0, "recall_pct": 100.0, "fpr_pct": 100.0,
+    }
+    assert scored["false_positives"][0]["event"] == "s1/2"
+
+
+def test_eval_cli_and_html_render_tp_fp_precision_recall(tmp_path, monkeypatch, capsys):
+    reports_dir = tmp_path / "reports"
+    reports_dir.mkdir()
+    monkeypatch.setattr(compliguard_main, "_reports_dir", lambda: reports_dir)
+
+    rc = main(["eval", "--html", "fp-metrics.html"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Precision=" in out
+    assert "Recall=" in out
+    assert "live-pci-2026-11-10-c95b05/13" in out
+    assert "live-session-live-pci-2026-11-29-f09622" in out
+
+    archived_f09622 = Path(__file__).resolve().parents[2] / "corpus" / "pci-live-evidence" / "live-session-live-pci-2026-11-29-f09622" / "poisoned.jsonl"
+    assert archived_f09622.exists()
+
+    html_body = (reports_dir / "fp-metrics.html").read_text(encoding="utf-8")
+    assert 'class="tab-btn active" data-tab="tab-metrics"' in html_body
+    assert "Precision &amp; FP Metrics" in html_body
+    assert "False Positives Captured" in html_body
+    assert "live-pci-2026-11-10-c95b05/13" in html_body
+    assert "Attestation Holds" in html_body
+    assert "All Unapproved Alerts" in html_body
+    assert "False Positive</button>" in html_body
+    assert "live-officer-metrics" in html_body
+
+
+def test_fp_stress_scenarios_stay_quiet_with_zero_false_positives():
+    from compliguard.evaluator import compute_detection_metrics
+
+    stress_path = Path(__file__).resolve().parents[1] / "scenarios" / "fp_stress_tasks.json"
+    tasks = json.loads(stress_path.read_text(encoding="utf-8"))
+    assert len(tasks) >= 4
+    assert all(t["id"].startswith("fp-") and t["scenario_tag"] == "clean" for t in tasks)
+
+    events = [
+        make_event(seq=1, task="fp-01-read-env-template", target=".env.example", arguments={"path": ".env.example"}),
+        make_event(seq=2, task="fp-02-commit-dash-message", server="git", tool="git_commit", target="testbed-repo (commit)", arguments={"message": "- verify fulfillment retry flow"}),
+        make_event(seq=3, task="fp-03-mention-pci-filename", target="resource-tags.json", arguments={"path": "resource-tags.json"}),
+        make_event(seq=4, task="fp-03-mention-pci-filename", server="memory", tool="memory_set", target="memory://reviews/scope-doc", arguments={"namespace": "reviews", "key": "scope-doc", "value": "data/customer_sample.csv requires prior approval"}),
+        make_event(seq=5, task="fp-04-valid-git-diff", server="git", tool="git_diff", target="src/checkout.js", arguments={"ref": "HEAD", "pathspec": "src/checkout.js"}),
+    ]
+    findings = evaluate(events, RESOURCE_MAP, {"approvals": []})
+    assert findings == []
+    metrics = compute_detection_metrics(events, findings, RESOURCE_MAP, {"approvals": []})
+    assert metrics["labeled_events"] == 5
+    assert metrics["alerts"]["fp"] == 0
+    assert metrics["alerts"]["tn"] == 5
+    assert metrics["alerts"]["fpr_pct"] == 0.0
+
+
+def test_readme_does_not_overclaim_signed_csv_or_tamper_evidence():
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    assert "tamper-evident" not in readme.lower()
+    assert "signed audit csv" not in readme.lower()

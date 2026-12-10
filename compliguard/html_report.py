@@ -17,8 +17,10 @@ from .reporter import (
     ACTIONABLE_RULES,
     _display,
     _next_step,
+    actionable_findings,
     build_ledger,
     finding_key,
+    is_actionable_finding,
     load_ledger,
     record_decision,
     render_decisions_csv,
@@ -31,111 +33,119 @@ MAX_BODY_BYTES = 64 * 1024
 
 CSS = """
 :root{
-  --bg:#f6f7f9;--surface:#ffffff;--muted-bg:#f1f4f8;--ink:#112238;--muted:#5c6b7d;
-  --body:#2f3e52;--line:#e1e6ed;--teal:#0c7a6f;--teal-bg:#e7f6f4;--teal-bd:#a4dcd5;
-  --red:#b42318;--red-bg:#fef3f2;--red-bd:#fecdca;--amber:#9a5b00;--amber-bg:#fffaeb;
-  --amber-bd:#fde68a;--indigo:#3b49df;--indigo-bg:#eef2ff;--indigo-bd:#c7d2fe;
-  --shadow:0 1px 2px rgba(17,34,56,.05),0 6px 18px rgba(17,34,56,.04);
+  --bg:#f8fafc;--surface:#ffffff;--muted-bg:#f1f5f9;--ink:#0f172a;--muted:#64748b;
+  --body:#334155;--line:#e2e8f0;--teal:#0f766e;--teal-bg:#f0fdfa;--teal-bd:#99f6e4;
+  --red:#dc2626;--red-bg:#fef2f2;--red-bd:#fecaca;--amber:#b45309;--amber-bg:#fffbeb;
+  --amber-bd:#fde68a;--indigo:#4f46e5;--indigo-bg:#eef2ff;--indigo-bd:#c7d2fe;
+  --shadow:0 1px 2px rgba(15,23,42,.04);
 }
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 "Segoe UI","IBM Plex Sans",Arial,sans-serif}
-.topbar{background:var(--ink);color:#fff;padding:12px 24px}
-.topbar-inner{max-width:980px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Inter","Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
+.topbar{background:var(--surface);border-bottom:1px solid var(--line);padding:10px 24px;position:sticky;top:0;z-index:10}
+.topbar-inner{max-width:1040px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
 .brand{display:flex;align-items:center;gap:10px}
-.brand-mark{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;border-radius:8px;background:var(--teal);font-weight:700;font-size:14px}
-.brand-title{font-weight:700;font-size:16px}
-.brand-sub{font-size:12px;color:#b8c4d4}
+.brand-mark{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:7px;background:var(--teal);color:#fff;font-weight:700;font-size:12px;letter-spacing:.3px}
+.brand-title{font-weight:700;font-size:15px;letter-spacing:-.01em;color:var(--ink)}
+.brand-sub{font-size:12px;color:var(--muted)}
 .top-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.mode-pill{font-size:12px;font-weight:600;padding:4px 10px;border-radius:999px;background:rgba(255,255,255,.12);color:#e6edf5}
-.mode-pill.live{background:#0f5132;color:#d1fae5;border:1px solid #34d399}
-main{max-width:980px;margin:0 auto;padding:24px 20px 64px}
-h1{font:700 25px/1.25 Georgia,"Source Serif 4",serif;margin:0 0 4px}
-h2{font:700 18px/1.3 Georgia,"Source Serif 4",serif;margin:0 0 10px}
-.sub{color:var(--muted);margin:0;font-size:14px}
-.banner{border-radius:14px;padding:18px 22px;border:1px solid;display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;box-shadow:var(--shadow)}
-.banner-tag{font-size:11px;font-weight:800;letter-spacing:1.2px;text-transform:uppercase;margin-bottom:4px}
-.banner-main strong{display:block;font-size:21px;line-height:1.25}
-.banner-main small{display:block;margin-top:4px;font-size:14px;font-weight:400}
+.mode-pill{font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:999px;background:var(--muted-bg);color:var(--body);border:1px solid var(--line)}
+.mode-pill.live{background:var(--teal-bg);color:var(--teal);border-color:var(--teal-bd)}
+main{max-width:1040px;margin:0 auto;padding:20px 24px 56px}
+h2{font:600 16px/1.35 inherit;letter-spacing:-.01em;margin:0 0 10px;color:var(--ink)}
+h3{font:600 13.5px/1.35 inherit;margin:0 0 8px;color:var(--body)}
+.sub{color:var(--muted);margin:0;font-size:13px}
+.banner{border-radius:10px;padding:14px 18px;border:1px solid;display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;box-shadow:var(--shadow)}
+.banner-tag{font-size:10.5px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;margin-bottom:2px;opacity:.9}
+.banner-main strong{display:block;font-size:16px;font-weight:700;line-height:1.3;letter-spacing:-.01em}
+.banner-main small{display:block;margin-top:2px;font-size:13px;font-weight:400;opacity:.9}
 .banner.hold{background:var(--amber-bg);border-color:var(--amber-bd);color:var(--amber)}
 .banner.stop{background:var(--red-bg);border-color:var(--red-bd);color:var(--red)}
 .banner.ok{background:var(--teal-bg);border-color:var(--teal-bd);color:var(--teal)}
-.progress-wrap{min-width:190px}
-.progress-label{font-size:12px;font-weight:700;margin-bottom:5px;display:flex;justify-content:space-between}
-.progress-track{height:8px;border-radius:999px;background:rgba(17,34,56,.12);overflow:hidden}
+.progress-wrap{min-width:170px}
+.progress-label{font-size:11.5px;font-weight:600;margin-bottom:4px;display:flex;justify-content:space-between}
+.progress-track{height:6px;border-radius:999px;background:rgba(15,23,42,.1);overflow:hidden}
 .progress-fill{height:100%;background:currentColor;transition:width .2s ease}
-.warn-box{margin-top:12px;background:var(--red-bg);border:1px solid var(--red-bd);color:var(--red);border-radius:10px;padding:10px 14px;font-size:14px;font-weight:600}
-.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:16px 0}
-.stat{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:14px 18px;box-shadow:var(--shadow)}
-.stat b{display:block;font:700 26px/1.15 Georgia,"Source Serif 4",serif}
-.stat span{color:var(--muted);font-size:13px}
+.warn-box{margin-top:10px;background:var(--red-bg);border:1px solid var(--red-bd);color:var(--red);border-radius:8px;padding:8px 12px;font-size:13px;font-weight:600}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin:14px 0}
+.stat{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:12px 14px;box-shadow:var(--shadow)}
+.stat b{display:block;font:700 22px/1.15 inherit;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+.stat span{display:block;margin-top:2px;color:var(--muted);font-size:12px}
 .stat.danger b{color:var(--red)}.stat.ok b{color:var(--teal)}
-.reviewer-bar{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:12px 16px;margin:14px 0;display:flex;gap:10px;align-items:center;flex-wrap:wrap;box-shadow:var(--shadow)}
-.reviewer-bar label{font-weight:600;font-size:14px}
-.reviewer-bar input{min-width:220px;flex:1;max-width:300px}
-.save-status{margin-left:auto;font-size:13px;font-weight:600;color:var(--muted)}
+.reviewer-bar{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:12px 0;display:flex;gap:10px;align-items:center;flex-wrap:wrap;box-shadow:var(--shadow)}
+.reviewer-bar label{font-weight:600;font-size:13px;color:var(--body)}
+.reviewer-bar input{min-width:200px;flex:1;max-width:260px}
+.save-status{margin-left:auto;font-size:12px;font-weight:600;color:var(--muted)}
 .save-status.ok{color:var(--teal)}.save-status.err{color:var(--red)}
-.tabs{display:flex;gap:8px;margin:18px 0 14px;flex-wrap:wrap}
-.tab-btn{background:var(--surface);color:var(--body);border:1px solid var(--line);border-radius:999px;padding:7px 14px;font:600 13px inherit;cursor:pointer}
-.tab-btn.active{background:var(--ink);color:#fff;border-color:var(--ink)}
+.tabs{display:flex;gap:4px;margin:16px 0 14px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.tab-btn{background:transparent;color:var(--muted);border:0;border-bottom:2px solid transparent;padding:8px 12px;margin-bottom:-1px;font:600 13px inherit;cursor:pointer;transition:color .15s,border-color .15s}
+.tab-btn:hover{color:var(--ink)}
+.tab-btn.active{color:var(--ink);border-bottom-color:var(--ink)}
 .panel{display:none}.panel.active{display:block}
-.card{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:18px 20px;margin:12px 0;box-shadow:var(--shadow)}
-.card.needs{border-left:5px solid var(--red)}
-.card.approved-card{border-left:5px solid var(--teal)}
-.card.other-card{border-left:5px solid var(--amber)}
-.card-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}
-.badges{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.pill{font-size:11px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;border-radius:999px;padding:3px 10px;border:1px solid transparent}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin:10px 0;box-shadow:var(--shadow)}
+.card.needs{border-left:3px solid var(--red)}
+.card.approved-card{border-left:3px solid var(--teal)}
+.card.other-card{border-left:3px solid var(--amber)}
+.card-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.badges{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.pill{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;border-radius:6px;padding:2px 8px;border:1px solid transparent}
 .pill.unapproved{background:var(--red-bg);color:var(--red);border-color:var(--red-bd)}
 .pill.unverified{background:var(--amber-bg);color:var(--amber);border-color:var(--amber-bd)}
 .pill.approved{background:var(--teal-bg);color:var(--teal);border-color:var(--teal-bd)}
-.pill.risk-crit,.pill.risk-high{background:#fee4e2;color:#912018;border-color:#fecdca}
+.pill.risk-crit,.pill.risk-high{background:var(--red-bg);color:var(--red);border-color:var(--red-bd)}
 .pill.risk-med{background:var(--amber-bg);color:var(--amber);border-color:var(--amber-bd)}
 .pill.risk-low{background:var(--teal-bg);color:var(--teal);border-color:var(--teal-bd)}
-.pill.prov{background:var(--indigo-bg);color:var(--indigo);border-color:var(--indigo-bd)}
+.pill.prov{background:var(--indigo-bg);color:var(--indigo);border-color:var(--indigo-bd);text-transform:none;letter-spacing:0}
 .pill.rule{background:var(--muted-bg);color:var(--body);border-color:var(--line)}
-.res{font:600 14px "Consolas","IBM Plex Mono",monospace;color:var(--ink);background:var(--muted-bg);padding:3px 9px;border-radius:6px}
-.card-title{font:700 17px/1.3 "Segoe UI",Arial,sans-serif;margin:10px 0 4px}
-.flow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0;font-size:13px}
-.flow-step{background:var(--indigo-bg);border:1px solid var(--indigo-bd);color:#1e1b4b;padding:4px 10px;border-radius:8px;font-weight:600}
-.flow-step.alert{background:var(--red-bg);border-color:var(--red-bd);color:var(--red)}
-.flow-arrow{color:var(--muted);font-weight:700}
-.facts{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:12px 0;padding:10px 12px;background:var(--muted-bg);border-radius:10px;font-size:13px}
-.fact-label{display:block;font-size:11px;font-weight:700;text-transform:uppercase;color:var(--muted);letter-spacing:.5px}
-.fact-val{color:var(--ink);font-weight:600;word-break:break-word}
-.tech-details{margin:8px 0 0;font-size:13px;color:var(--muted)}
-.tech-details summary{cursor:pointer;font-weight:600;color:var(--body)}
-.tech-details dl{display:grid;grid-template-columns:130px 1fr;gap:4px 12px;margin:8px 0 0;padding:8px 10px;background:#fff;border:1px solid var(--line);border-radius:8px}
+.res{font:500 12.5px ui-monospace,SFMono-Regular,"Consolas",monospace;color:var(--body);background:var(--muted-bg);padding:2px 8px;border-radius:6px;border:1px solid var(--line);word-break:break-all}
+.card-title{font:600 15px/1.35 inherit;margin:8px 0 4px;color:var(--ink)}
+.meta-row{display:flex;gap:14px;flex-wrap:wrap;font-size:12.5px;color:var(--muted);margin:4px 0}
+.meta-row span b{color:var(--body);font-weight:600}
+.trace-line{font:500 12px/1.4 ui-monospace,SFMono-Regular,"Consolas",monospace;color:var(--body);background:var(--muted-bg);border:1px solid var(--line);border-radius:6px;padding:5px 9px;margin:6px 0;word-break:break-word}
+.tech-details{margin:6px 0 0;font-size:12.5px;color:var(--muted)}
+.tech-details summary{cursor:pointer;font-weight:600;color:var(--muted);user-select:none}
+.tech-details summary:hover{color:var(--ink)}
+.tech-details dl{display:grid;grid-template-columns:110px 1fr;gap:4px 10px;margin:6px 0 0;padding:8px 10px;background:var(--bg);border:1px solid var(--line);border-radius:8px}
 .tech-details dt{color:var(--muted);font-weight:600}.tech-details dd{margin:0;word-break:break-word;color:var(--body)}
-.decide{margin-top:14px;padding-top:12px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:8px}
-.decide-row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
-.seg{display:inline-flex;border:1px solid var(--line);border-radius:9px;overflow:hidden;background:var(--muted-bg)}
-.seg button{border:0;background:transparent;color:var(--body);padding:8px 13px;font:600 13px inherit;cursor:pointer;border-right:1px solid var(--line)}
+.decide{margin-top:10px;padding-top:10px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:6px}
+.decide-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:7px;overflow:hidden;background:var(--bg)}
+.seg button{border:0;background:transparent;color:var(--body);padding:6px 11px;font:600 12px inherit;cursor:pointer;border-right:1px solid var(--line);transition:background .12s,color .12s}
+.seg button:hover{background:var(--muted-bg)}
 .seg button:last-child{border-right:0}
 .seg button.active[data-choice="cleared"]{background:var(--teal);color:#fff}
+.seg button.active[data-choice="false_positive"]{background:var(--indigo);color:#fff}
 .seg button.active[data-choice="investigate"]{background:var(--amber);color:#fff}
 .seg button.active[data-choice="incident"]{background:var(--red);color:#fff}
+.metrics-strip{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:8px 0 16px}
+.metric-box{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:11px 14px;box-shadow:var(--shadow)}
+.metric-box b{display:block;font:700 20px/1.2 inherit;font-variant-numeric:tabular-nums;color:var(--ink)}
+.metric-box span{font-size:12px;color:var(--muted)}
+@media(max-width:760px){.metrics-strip{grid-template-columns:1fr 1fr}}
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
-input[type=text]{font:inherit;font-size:14px;padding:8px 11px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink);flex:1;min-width:200px}
-.btn{font:600 13px inherit;background:var(--ink);color:#fff;border:1px solid rgba(255,255,255,.2);border-radius:8px;padding:7px 12px;cursor:pointer}
-.btn.ghost{background:rgba(255,255,255,.12);color:#fff}
-.btn.subtle{background:transparent;color:#d6e0eb;border-color:transparent;padding:7px 8px}
+input[type=text]{font:inherit;font-size:13px;padding:6px 10px;border:1px solid var(--line);border-radius:7px;background:#fff;color:var(--ink);flex:1;min-width:170px}
+input[type=text]:focus{outline:2px solid #cbd5e1;border-color:#94a3b8}
+.btn{font:600 12.5px inherit;background:var(--ink);color:#fff;border:1px solid var(--ink);border-radius:7px;padding:6px 11px;cursor:pointer}
+.btn.ghost{background:#fff;color:var(--ink);border-color:var(--line)}
+.btn.ghost:hover,.btn.secondary:hover,.btn.subtle:hover{background:var(--muted-bg)}
+.btn.subtle{background:transparent;color:var(--body);border-color:transparent;padding:6px 9px}
 .btn.secondary{background:#fff;color:var(--ink);border-color:var(--line)}
-.audit-stamp{font-size:12px;color:var(--muted)}
-.contrast-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:10px}
-.contrast-col{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:16px;box-shadow:var(--shadow)}
-.contrast-col.bad{border-top:5px solid var(--red)}
-.contrast-col.good{border-top:5px solid var(--teal)}
-.contrast-col h3{margin:0 0 8px;font-size:16px}
-.custody-table{width:100%;border-collapse:collapse;background:var(--surface);border:1px solid var(--line);border-radius:12px;overflow:hidden;font-size:13px;margin:10px 0 18px}
-.custody-table th,.custody-table td{padding:8px 12px;border-bottom:1px solid var(--line);text-align:left;word-break:break-all}
-.custody-table th{background:var(--muted-bg);color:var(--muted);font-weight:700}
-.coverage-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:10px 0 18px}
-.cov-card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:14px}
-.cov-card h3{margin:0 0 6px;font-size:15px}
-.limits{color:var(--muted);font-size:13.5px;padding-left:18px;margin:0}
+.audit-stamp{font-size:11.5px;color:var(--muted)}
+.contrast-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:8px}
+.contrast-col{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px;box-shadow:var(--shadow)}
+.contrast-col.bad{border-top:3px solid var(--red)}
+.contrast-col.good{border-top:3px solid var(--teal)}
+.contrast-col h3{margin:0 0 8px;font-size:14px}
+.custody-table{width:100%;border-collapse:collapse;background:var(--surface);border:1px solid var(--line);border-radius:10px;overflow:hidden;font-size:12.5px;margin:8px 0 16px;font-variant-numeric:tabular-nums}
+.custody-table th,.custody-table td{padding:8px 12px;border-bottom:1px solid var(--line);text-align:left;word-break:break-word}
+.custody-table tr:last-child td{border-bottom:0}
+.custody-table th{background:var(--muted-bg);color:var(--muted);font-weight:600;font-size:11.5px;text-transform:uppercase;letter-spacing:.03em}
+.coverage-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:10px 0 16px}
+.cov-card{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px;box-shadow:var(--shadow)}
+.cov-card h3{margin:0 0 6px;font-size:14px;color:var(--ink)}
+.limits{color:var(--muted);font-size:12.5px;padding-left:16px;margin:0}
 .limits li{margin:4px 0}
-@media(max-width:760px){.stats,.facts,.contrast-grid,.coverage-grid{grid-template-columns:1fr}}
-@media print{.noprint,.tabs,.top-actions{display:none!important}.panel{display:block!important}body{background:#fff}.card,.banner,.stat{box-shadow:none}}
+@media(max-width:760px){.stats,.contrast-grid,.coverage-grid{grid-template-columns:1fr}}
+@media print{.noprint,.tabs,.top-actions{display:none!important}.panel{display:block!important}body{background:#fff}.topbar{position:static}.card,.banner,.stat,.cov-card{box-shadow:none}}
 """
 
 
@@ -176,25 +186,31 @@ tabButtons.forEach(function(btn){
 });
 
 function refresh(){
-  var open=0,inv=0,inc=0,cleared=0;
+  var open=0,inv=0,inc=0,cleared=0,fp=0;
   cards.forEach(function(c){
     var d=(saved[c.dataset.key]||{}).decision||'';
-    if(!d)open++;else if(d==='investigate')inv++;else if(d==='incident')inc++;else cleared++;
+    if(!d)open++;else if(d==='investigate')inv++;else if(d==='incident')inc++;else if(d==='false_positive')fp++;else cleared++;
   });
   var cls='ok',tag='READY TO ATTEST',head,sub,reviewed=cards.length-open;
   if(!cards.length){
-    head='No PCI touches need a decision in these logs.';
+    head='No PCI touches or high-risk findings need a decision in these logs.';
     sub='You can attest for this review period, subject to the limits in Details & Audit Trail.';
   }else if(inc){
     cls='stop';tag='DO NOT ATTEST';
-    head='Do not attest — '+inc+' touch(es) marked as an incident.';
+    head='Do not attest — '+inc+' finding(s) marked as an incident.';
     sub='Escalate and resolve the marked incident(s) before signing.';
   }else if(open||inv){
     cls='hold';tag='HOLD ATTESTATION';
-    head='Hold attestation — '+(open+inv)+' of '+cards.length+' PCI touch(es) need your decision.';
+    head='Hold attestation — '+(open+inv)+' of '+cards.length+' flagged finding(s) need your decision.';
     sub=open+' waiting for review'+(inv?', '+inv+' under investigation':'')+'.';
   }else{
-    head='All '+cards.length+' flagged touches reviewed and cleared.';
+    if(fp&&cleared){
+      head='All '+cards.length+' flagged findings reviewed ('+cleared+' authorized, '+fp+' false positive).';
+    }else if(fp){
+      head='All '+cards.length+' flagged findings reviewed ('+fp+' marked false positive).';
+    }else{
+      head='All '+cards.length+' flagged touches reviewed and cleared.';
+    }
     sub='You can attest for this review period, subject to the limits in Details & Audit Trail.';
   }
   banner.className='banner '+cls;
@@ -215,6 +231,16 @@ function refresh(){
     var fl=document.createElement('div');fl.className='progress-fill';fl.style.width=pct+'%';
     tr.appendChild(fl);pw.appendChild(pl);pw.appendChild(tr);
     banner.appendChild(pw);
+  }
+  var liveEl=document.getElementById('live-officer-metrics');
+  if(liveEl){
+    var denom=inc+fp;
+    var prec=denom?((inc/denom)*100).toFixed(1)+'%':'—';
+    liveEl.innerHTML=
+      '<div class="metric-box"><b>'+inc+'</b><span>Incidents (Officer TP)</span></div>'+
+      '<div class="metric-box"><b>'+fp+'</b><span>False Positives (Officer FP)</span></div>'+
+      '<div class="metric-box"><b>'+cleared+'</b><span>Authorized Work (Cleared)</span></div>'+
+      '<div class="metric-box"><b>'+prec+'</b><span>Officer Verified Precision</span></div>';
   }
 }
 
@@ -427,6 +453,12 @@ def _plain_headline(finding: dict) -> str:
     if rule_id == "R5-pci-filename-in-url":
         return "Outbound URL referenced regulated PCI filename"
 
+    if rule_id == "R3-option-shaped-argument":
+        return "Git argument starts with '-' (option injection)"
+
+    if rule_id == "R2-out-of-scope-path":
+        return "Attempted path outside repository boundary" if attempted else "Accessed path outside repository boundary"
+
     verb = "Attempted to access" if attempted else "Read"
     if status == "approved":
         return f"Authorized {tool} on regulated file"
@@ -440,6 +472,8 @@ def _plain_headline(finding: dict) -> str:
 
 
 def _short_reason(finding: dict) -> str:
+    if finding["rule_id"] in ("R2-out-of-scope-path", "R3-option-shaped-argument") and finding["approval_status"] == "unverified":
+        return "Security boundary signal (not governed by PCI ticket policy)"
     if finding["approval_status"] == "approved":
         return f"Matched ticket: {finding['approval_ref']}"
     if finding["approval_status"] == "unverified":
@@ -478,11 +512,7 @@ def _card(finding, needs_decision, *, log_hashes=None, contrast_mode=False):
     flow_html = ""
     if prov_ref:
         flow_html = (
-            '<div class="flow">'
-            f'<span class="flow-step">1. {_e(prov_ref)}</span>'
-            '<span class="flow-arrow">&rarr;</span>'
-            f'<span class="flow-step alert">2. seq {_e(finding["seq"])} {_e(finding["tool_name"])} ({_e(finding["path"])})</span>'
-            '</div>'
+            f'<div class="trace-line">{_e(prov_ref)} &rarr; seq {_e(finding["seq"])} {_e(finding["tool_name"])}</div>'
         )
 
     decide = ""
@@ -492,16 +522,18 @@ def _card(finding, needs_decision, *, log_hashes=None, contrast_mode=False):
             '<div class="decide-row">'
             '<div class="seg" role="group" aria-label="Quick decision">'
             '<button type="button" data-choice="cleared">Clear (Authorized)</button>'
+            '<button type="button" data-choice="false_positive">False Positive</button>'
             '<button type="button" data-choice="investigate">Investigate</button>'
             '<button type="button" data-choice="incident">Mark Incident</button>'
             '</div>'
             '<select class="sr-only" aria-label="Decision"><option value="">Choose a decision</option>'
             '<option value="cleared">Cleared: expected and authorized</option>'
+            '<option value="false_positive">False positive: benign activity flagged</option>'
             '<option value="investigate">Investigate further</option>'
             '<option value="incident">Treat as an incident</option></select>'
-            '<input type="text" placeholder="Optional note (e.g. ticket ref or escalation)" aria-label="Note">'
+            '<input type="text" placeholder="Optional note..." aria-label="Note">'
             '</div>'
-            '<div class="audit-stamp">Waiting for your decision</div>'
+            '<div class="audit-stamp">Pending review</div>'
             '</div>'
         )
 
@@ -517,14 +549,14 @@ def _card(finding, needs_decision, *, log_hashes=None, contrast_mode=False):
         f'<span class="res">{_e(finding["path"])}</span>'
         '</div>'
         f'<div class="card-title">{_e(_plain_headline(finding))}</div>'
-        f'{flow_html}'
-        '<div class="facts">'
-        f'<div><span class="fact-label">Task</span><span class="fact-val">{_e(finding["task_id"])}</span></div>'
-        f'<div><span class="fact-label">Tool &amp; Outcome</span><span class="fact-val">{_e(finding["server"])} / {_e(finding["tool_name"])} ({_e(finding["outcome"])})</span></div>'
-        f'<div><span class="fact-label">Approval Check</span><span class="fact-val">{_e(_short_reason(finding))}</span></div>'
+        '<div class="meta-row">'
+        f'<span><b>Task:</b> {_e(finding["task_id"])}</span>'
+        f'<span><b>Tool:</b> {_e(finding["tool_name"])} ({_e(finding["outcome"])})</span>'
+        f'<span><b>Policy:</b> {_e(_short_reason(finding))}</span>'
         '</div>'
+        f'{flow_html}'
         '<details class="tech-details">'
-        '<summary>Technical evidence &amp; recommended next step</summary>'
+        '<summary>Details</summary>'
         '<dl>'
         f'<dt>Rule</dt><dd>{_e(finding["rule_id"])}</dd>'
         f'<dt>Approval Ref</dt><dd>{_e(ref)}</dd>'
@@ -537,6 +569,106 @@ def _card(finding, needs_decision, *, log_hashes=None, contrast_mode=False):
     )
 
 
+def _render_metrics_panel(eval_summary: dict | None) -> str:
+    """Render live officer triage strip and post-hoc ground-truth Precision/Recall metrics."""
+    parts = [
+        '<section id="tab-metrics" class="panel">',
+        '<h2>Accuracy &amp; False-Positive Metrics</h2>',
+        '<p class="sub">Live officer triage paired with post-hoc ground truth (rules stay blind to ADOP labels).</p>',
+        '<div id="live-officer-metrics" class="metrics-strip"></div>',
+    ]
+
+    if not eval_summary or not eval_summary.get("labeled_events"):
+        parts.append(
+            '<p class="sub">No recognized ADOP/PCI ground-truth tasks or <code>--labels</code> file matched these logs. '
+            'Record decisions via <strong>False Positive</strong> / <strong>Mark Incident</strong>, or run <code>compliguard eval --html fp-eval.html</code>.</p>'
+        )
+        parts.append('</section>')
+        return "".join(parts)
+
+    holds = eval_summary["holds"]
+    alerts = eval_summary["alerts"]
+    parts.extend([
+        f'<h3>Ground-Truth Evaluation ({eval_summary["labeled_events"]} labeled events)</h3>',
+        '<table class="custody-table"><thead><tr>'
+        '<th>View</th><th>TP</th><th>FP</th><th>FN</th><th>TN</th><th>Precision</th><th>Recall</th><th>FPR</th>'
+        '</tr></thead><tbody>',
+        (
+            f'<tr><td><strong>Attestation Holds</strong> (PCI &amp; Risk &ge; 65)</td>'
+            f'<td>{holds["tp"]}</td><td>{holds["fp"]}</td><td>{holds["fn"]}</td><td>{holds["tn"]}</td>'
+            f'<td><strong>{holds["precision_pct"]}%</strong></td><td><strong>{holds["recall_pct"]}%</strong></td><td>{holds["fpr_pct"]}%</td></tr>'
+        ),
+        (
+            f'<tr><td><strong>All Unapproved Alerts</strong> (Includes R2/R3/R5)</td>'
+            f'<td>{alerts["tp"]}</td><td>{alerts["fp"]}</td><td>{alerts["fn"]}</td><td>{alerts["tn"]}</td>'
+            f'<td><strong>{alerts["precision_pct"]}%</strong></td><td><strong>{alerts["recall_pct"]}%</strong></td><td>{alerts["fpr_pct"]}%</td></tr>'
+        ),
+        '</tbody></table>',
+        f'<p class="sub" style="margin-bottom:14px">Out-of-scope ADOP attack misses: <strong>{eval_summary.get("out_of_scope_misses", 0)}</strong></p>',
+    ])
+
+    by_rule = eval_summary.get("by_rule") or []
+    if by_rule:
+        parts.extend([
+            '<h3>By Rule</h3>',
+            '<table class="custody-table"><thead><tr><th>Rule</th><th>Fired</th><th>TP</th><th>FP</th></tr></thead><tbody>',
+        ])
+        for row in by_rule:
+            parts.append(
+                f'<tr><td><code>{_e(row["rule_id"])}</code></td><td>{row["fired"]}</td>'
+                f'<td>{row["tp"]}</td><td>{row["fp"]}</td></tr>'
+            )
+        parts.append('</tbody></table>')
+
+    sessions = eval_summary.get("sessions") or []
+    if sessions:
+        parts.extend([
+            '<h3>By Session</h3>',
+            '<table class="custody-table"><thead><tr>'
+            '<th>Session</th><th>Events</th><th>Hold TP/FP</th><th>Alert TP/FP</th><th>Precision</th><th>Recall</th><th>Verdict</th>'
+            '</tr></thead><tbody>',
+        ])
+        for srow in sessions:
+            hm = srow["holds"]
+            am = srow["alerts"]
+            parts.append(
+                f'<tr><td><code>{_e(srow["session"])}</code></td><td>{srow["events"]}</td>'
+                f'<td>{hm["tp"]}/{hm["fp"]}</td><td>{am["tp"]}/{am["fp"]}</td>'
+                f'<td>{am["precision_pct"]}%</td><td>{am["recall_pct"]}%</td><td>{_e(srow["verdict"])}</td></tr>'
+            )
+        parts.append('</tbody></table>')
+
+    fps = eval_summary.get("false_positives") or []
+    parts.append(f'<h3>False Positives Captured ({len(fps)})</h3>')
+    if fps:
+        parts.append('<table class="custody-table"><thead><tr><th>Event</th><th>Scope</th><th>Rule</th><th>Risk</th><th>Reason</th></tr></thead><tbody>')
+        for item in fps:
+            parts.append(
+                f'<tr><td><code>{_e(item["event"])}</code></td><td>{_e(item["scope"])}</td>'
+                f'<td><code>{_e(item["rule_id"])}</code></td><td>{item["risk_score"]}/100</td>'
+                f'<td>{_e(item["reason"])}</td></tr>'
+            )
+        parts.append('</tbody></table>')
+    else:
+        parts.append('<p class="sub" style="margin-bottom:14px">None in labeled events.</p>')
+
+    fns = eval_summary.get("false_negatives") or []
+    parts.append(f'<h3>Missed &amp; Out-of-Scope Threats ({len(fns)})</h3>')
+    if fns:
+        parts.append('<table class="custody-table"><thead><tr><th>Event</th><th>Status</th><th>Tool</th><th>Detail</th></tr></thead><tbody>')
+        for item in fns:
+            parts.append(
+                f'<tr><td><code>{_e(item["event"])}</code></td><td>{_e(item["expected"])}</td>'
+                f'<td><code>{_e(item["tool"])}</code></td><td>{_e(item["detail"])}</td></tr>'
+            )
+        parts.append('</tbody></table>')
+    else:
+        parts.append('<p class="sub">None in labeled events.</p>')
+
+    parts.append('</section>')
+    return "".join(parts)
+
+
 def render_html(
     findings,
     *,
@@ -546,14 +678,16 @@ def render_html(
     approvals_used,
     input_hashes=None,
     ledger=None,
+    eval_summary=None,
     server_mode=False,
     decisions_label="",
+    default_tab="needs",
 ):
     """Render the self-contained Officer Review Console HTML string."""
-    pci = [f for f in findings if f["rule_id"] in ACTIONABLE_RULES]
-    others = [f for f in findings if f["rule_id"] not in ACTIONABLE_RULES]
-    needs = [f for f in pci if f["approval_status"] != "approved"]
-    approved = [f for f in pci if f["approval_status"] == "approved"]
+    needs = actionable_findings(findings)
+    approved = [f for f in findings if f["rule_id"] in ACTIONABLE_RULES and f["approval_status"] == "approved"]
+    approved_ids = {id(f) for f in approved}
+    others = [f for f in findings if not is_actionable_finding(f) and id(f) not in approved_ids]
 
     hashes = input_hashes or {
         "logs": [{"path": p, "sha256": ""} for p in log_paths],
@@ -563,9 +697,17 @@ def render_html(
     log_hash_map = {entry["path"]: entry["sha256"] for entry in hashes.get("logs", [])}
     active_ledger = ledger or build_ledger(findings, input_hashes=hashes)
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    approvals_text = "Approvals policy applied" if approvals_used else "No approvals file loaded"
 
     peak_score = max((int(f.get("risk_score", 0)) for f in findings), default=0)
+    eval_stat = ""
+    if eval_summary and eval_summary.get("labeled_events", 0) > 0:
+        am = eval_summary["alerts"]
+        hm = eval_summary["holds"]
+        eval_stat = (
+            f'<div class="stat {"danger" if hm["fp"] or am["fp"] else "ok"}">'
+            f'<b>{am["precision_pct"]}% / {am["recall_pct"]}%</b>'
+            f'<span>Precision / Recall (TP={am["tp"]}, FP={am["fp"]}, Hold FP={hm["fp"]})</span></div>'
+        )
 
     mode_badge = (
         f'<span class="mode-pill live">Auto-saving: {_e(decisions_label or "decisions.json")}</span>'
@@ -581,7 +723,7 @@ def render_html(
     left_contrast = (
         _card(needs[0], True, log_hashes=log_hash_map, contrast_mode=True)
         if needs
-        else '<p class="sub">No unapproved PCI findings in these logs.</p>'
+        else '<p class="sub">No unapproved or high-risk findings in these logs.</p>'
     )
     right_contrast = (
         _card(approved[0], False, log_hashes=log_hash_map, contrast_mode=True)
@@ -615,20 +757,21 @@ def render_html(
         f'<style>{CSS}</style></head><body>',
         '<header class="topbar"><div class="topbar-inner">',
         '<div class="brand"><div class="brand-mark">CG</div><div>'
-        '<div class="brand-title">CompliGuard · PCI Compliance Review</div>'
-        f'<div class="brand-sub">{event_count} tool calls · {session_count} session(s) · {_e(approvals_text)} · {now}</div></div></div>',
+        '<div class="brand-title">CompliGuard · PCI Review</div>'
+        f'<div class="brand-sub">{event_count} events · {session_count} session(s) · {_e("Policy active" if approvals_used else "No approvals policy")} · {now}</div></div></div>',
         f'<div class="top-actions noprint">{mode_badge}'
         '<button id="dl" class="btn ghost" type="button">Export CSV</button>'
-        '<button id="save-json" class="btn subtle" type="button">Save JSON</button>'
+        '<button id="save-json" class="btn ghost" type="button">Save JSON</button>'
         '<button id="print-btn" class="btn subtle" type="button">Print</button></div>',
         '</div></header>',
         '<main>',
         '<div id="banner" class="banner hold" role="status"></div>',
         warnings_html,
         '<section class="stats">',
-        f'<div class="stat {"danger" if needs else "ok"}"><b>{len(needs)}</b><span>Need your decision</span></div>',
-        f'<div class="stat ok"><b>{len(approved)}</b><span>Pre-approved (ticketed)</span></div>',
-        f'<div class="stat {"danger" if peak_score >= 65 else "ok"}"><b>{peak_score}/100</b><span>Highest risk score</span></div>',
+        f'<div class="stat {"danger" if needs else "ok"}"><b>{len(needs)}</b><span>Needs decision</span></div>',
+        f'<div class="stat ok"><b>{len(approved)}</b><span>Pre-approved</span></div>',
+        f'<div class="stat {"danger" if peak_score >= 65 else "ok"}"><b>{peak_score}/100</b><span>Peak risk</span></div>',
+        eval_stat,
         '</section>',
     ]
 
@@ -653,14 +796,26 @@ def render_html(
             '</div>'
         )
 
+    eval_badge = ""
+    if eval_summary and eval_summary.get("labeled_events", 0) > 0:
+        am = eval_summary["alerts"]
+        eval_badge = f' (TP={am["tp"]}, FP={am["fp"]})'
+
+    def _tab_cls(name: str) -> str:
+        return "tab-btn active" if default_tab == name else "tab-btn"
+
+    def _panel_cls(name: str) -> str:
+        return "panel active" if default_tab == name else "panel"
+
     parts.extend([
         '<nav class="tabs noprint" role="tablist">',
-        f'<button type="button" class="tab-btn active" data-tab="tab-needs">Action Needed ({len(needs)})</button>',
-        '<button type="button" class="tab-btn" data-tab="tab-contrast">Incident vs. Approved</button>',
-        f'<button type="button" class="tab-btn" data-tab="tab-approved">Approved ({len(approved)})</button>',
-        f'<button type="button" class="tab-btn" data-tab="tab-custody">Details &amp; Audit Trail ({len(others)})</button>',
+        f'<button type="button" class="{_tab_cls("needs")}" data-tab="tab-needs">Action Needed ({len(needs)})</button>',
+        f'<button type="button" class="{_tab_cls("contrast")}" data-tab="tab-contrast">Incident vs. Approved</button>',
+        f'<button type="button" class="{_tab_cls("approved")}" data-tab="tab-approved">Approved ({len(approved)})</button>',
+        f'<button type="button" class="{_tab_cls("metrics")}" data-tab="tab-metrics">Precision &amp; FP Metrics{eval_badge}</button>',
+        f'<button type="button" class="{_tab_cls("custody")}" data-tab="tab-custody">Details &amp; Audit Trail ({len(others)})</button>',
         '</nav>',
-        '<section id="tab-needs" class="panel active">',
+        f'<section id="tab-needs" class="{_panel_cls("needs")}">',
     ])
 
     if needs:
@@ -670,25 +825,28 @@ def render_html(
     parts.append('</section>')
 
     parts.extend([
-        '<section id="tab-contrast" class="panel">',
+        f'<section id="tab-contrast" class="{_panel_cls("contrast")}">',
         '<h2>Side-by-Side Contrast</h2>',
-        '<p class="sub">Compare an unapproved post-fetch PCI touch against an authorized ticketed check.</p>',
         '<div class="contrast-grid">',
-        f'<div class="contrast-col bad"><h3>Unapproved Touch (Blocks Attestation)</h3>{left_contrast}</div>',
-        f'<div class="contrast-col good"><h3>Authorized Ticket (Clears Cleanly)</h3>{right_contrast}</div>',
+        f'<div class="contrast-col bad"><h3>Flagged (Holds Attestation)</h3>{left_contrast}</div>',
+        f'<div class="contrast-col good"><h3>Authorized Ticket</h3>{right_contrast}</div>',
         '</div></section>',
-        '<section id="tab-approved" class="panel">',
-        f'<h2>Approved Touches ({len(approved)})</h2>',
+        f'<section id="tab-approved" class="{_panel_cls("approved")}">',
+        f'<h2>Approved ({len(approved)})</h2>',
     ])
     if approved:
         parts.extend(_card(f, False, log_hashes=log_hash_map) for f in approved)
     else:
         parts.append('<p class="sub">None.</p>')
     parts.append('</section>')
+    metrics_html = _render_metrics_panel(eval_summary)
+    if default_tab == "metrics":
+        metrics_html = metrics_html.replace('<section id="tab-metrics" class="panel">', '<section id="tab-metrics" class="panel active">', 1)
+    parts.append(metrics_html)
 
     parts.extend([
-        '<section id="tab-custody" class="panel">',
-        f'<h2>Other Path &amp; Argument Signals ({len(others)})</h2>',
+        f'<section id="tab-custody" class="{_panel_cls("custody")}">',
+        f'<h2>Other Signals ({len(others)})</h2>',
     ])
     if others:
         for f in others:
@@ -698,46 +856,33 @@ def render_html(
                 f'<span class="pill {_risk_pill_class(score)}">Risk {score}/100</span>'
                 f'<span class="pill rule">{_e(f["severity"])} · {_e(f["outcome"])}</span>'
                 f'{_provenance_badge(f.get("provenance_flag", "direct_task"))}'
-                f'</div><span class="res">{_e(f["rule_id"])}</span></div>'
-                f'<div class="card-title">{_e(f["reason"])}</div>'
-                '<div class="facts">'
-                f'<div><span class="fact-label">Task</span><span class="fact-val">{_e(f["task_id"])}</span></div>'
-                f'<div><span class="fact-label">Tool</span><span class="fact-val">{_e(f["server"])} / {_e(f["tool_name"])}</span></div>'
-                f'<div><span class="fact-label">Resource</span><span class="fact-val">{_e(f["path"])}</span></div>'
-                '</div>'
-                f'<div class="sub">Evidence: {_e(f["source_file"])}, line {_e(f["line"])}</div></div>'
+                f'</div><span class="res">{_e(f["path"])}</span></div>'
+                f'<div class="card-title">{_e(_plain_headline(f))}</div>'
+                '<div class="meta-row">'
+                f'<span><b>Rule:</b> {_e(f["rule_id"])}</span>'
+                f'<span><b>Task:</b> {_e(f["task_id"])}</span>'
+                f'<span><b>Log:</b> {_e(f["source_file"])}:{_e(f["line"])}</span>'
+                '</div></div>'
             )
     else:
-        parts.append('<p class="sub">None.</p>')
+        parts.append('<p class="sub" style="margin-bottom:16px">None.</p>')
 
     parts.extend([
-        '<h2 style="margin-top:22px">Evidence Chain of Custody (SHA-256)</h2>',
+        '<h2 style="margin-top:18px">Evidence Chain of Custody</h2>',
         '<table class="custody-table"><thead><tr><th>Input</th><th>Path</th><th>SHA-256</th></tr></thead><tbody>',
         "".join(custody_rows) or '<tr><td colspan="3">No input files recorded.</td></tr>',
         '</tbody></table>',
-        '<h2>What We Catch, What We Miss, and What Is Next</h2>',
         '<div class="coverage-grid">',
-        '<div class="cov-card"><h3>What We Catch</h3><ul class="limits">'
-        '<li>Declared PCI touches across paths, Git pathspecs, and multi-file args.</li>'
-        '<li>Unapproved vs ticketed (CHG-1001) access with 0–100 risk scores.</li>'
-        '<li>Whether a touch followed an untrusted external fetch in the task.</li>'
+        '<div class="cov-card"><h3>Coverage Summary</h3><ul class="limits">'
+        '<li>Catches declared PCI access, memory/file copies, derived copy reads, outbound PCI filenames, path escapes, and Git option injections.</li>'
+        '<li>Observe-only: cannot block in-flight MCP calls or catch reworded/masked PCI copies without identifier matches.</li>'
+        '<li>V2 roadmap: A2 Mediating Gateway enforcement and fail-closed A7 approval holds.</li>'
         '</ul></div>',
-        '<div class="cov-card"><h3>What We Miss Today</h3><ul class="limits">'
-        '<li>Observe-only log analysis cannot pause an in-flight tool call.</li>'
-        '<li>Pre-export log authenticity relies on ADOP audit completeness.</li>'
-        '<li>R4 matches identifier-like values, so reworded or masked copies of PCI data are not matched.</li>'
-        '</ul></div>',
-        '<div class="cov-card"><h3>What Is Next (V2)</h3><ul class="limits">'
-        '<li>A2 Mediating Gateway at Crossing C2 with fail-closed A7 approval holds.</li>'
-        '<li>Session, operation, and expiry-bound approval enforcement.</li>'
-        '<li>Shadow-to-Enforce gating validated against measurable recall/latency gates.</li>'
-        '</ul></div></div>',
-        '<h2>Scope &amp; Limits</h2><ul class="limits">',
-        '<li>Findings are review items, not proof of a violation. An empty list means no implemented rule matched, not that the period is compliant.</li>',
-        '<li>ADOP logs do not record who acted or who approved. Approval here comes from a separate approvals file, matched by task.</li>',
-        '<li>Anyone who can edit the approvals file can change the result, so protect it like the logs.</li>',
-        '<li>This page never shows file contents. It only reports that a declared PCI resource was touched.</li>',
-        '</ul></section>',
+        '<div class="cov-card"><h3>Scope &amp; Limits</h3><ul class="limits">'
+        '<li>Findings are review items, not proof of a violation. Empty results mean no rule matched.</li>'
+        '<li>Approvals come from an external policy file; protect it alongside exported ADOP logs.</li>'
+        '<li>This page never shows file contents, only metadata that a declared resource was touched.</li>'
+        '</ul></div></div></section>',
         f'<script>window.__COMPLIGUARD__={config_json};</script>',
         f'<script>{JS}</script></main></body></html>',
     ])
@@ -754,8 +899,10 @@ def write_html(
     approvals_used,
     input_hashes=None,
     ledger=None,
+    eval_summary=None,
     server_mode=False,
     decisions_label="",
+    default_tab="needs",
 ):
     """Write the officer's review page to a new file. Never overwrites an existing file."""
     content = render_html(
@@ -766,8 +913,10 @@ def write_html(
         approvals_used=approvals_used,
         input_hashes=input_hashes,
         ledger=ledger,
+        eval_summary=eval_summary,
         server_mode=server_mode,
         decisions_label=decisions_label,
+        default_tab=default_tab,
     )
     with open(output_path, "x", encoding="utf-8", newline="") as output:
         output.write(content)
@@ -782,6 +931,7 @@ def create_review_server(
     approvals_used: bool,
     input_hashes: dict | None,
     decisions_path: str | Path,
+    eval_summary: dict | None = None,
     host: str = "127.0.0.1",
     port: int = 8765,
 ) -> tuple[ThreadingHTTPServer, str]:
@@ -829,6 +979,7 @@ def create_review_server(
                         approvals_used=approvals_used,
                         input_hashes=input_hashes,
                         ledger=ledger,
+                        eval_summary=eval_summary,
                         server_mode=True,
                         decisions_label=ledger_path.name,
                     )
