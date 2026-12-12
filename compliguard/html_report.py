@@ -13,6 +13,15 @@ import json
 from pathlib import Path
 import threading
 
+from .privacy import (
+    base_name,
+    evidence_ref,
+    load_policy,
+    resource_name,
+    rule_summary,
+    safe_provenance_ref,
+    scrub_text,
+)
 from .reporter import (
     ACTIONABLE_RULES,
     _display,
@@ -29,6 +38,14 @@ from .reporter import (
 
 
 MAX_BODY_BYTES = 64 * 1024
+
+# Fields the page may show, set at the start of each render from the P-01 allowlist
+# and any approved G-01 exceptions. None means no policy has been loaded yet.
+_SHOWN_FIELDS = None
+
+
+def _shows(field: str) -> bool:
+    return _SHOWN_FIELDS is None or field in _SHOWN_FIELDS
 
 
 CSS = """
@@ -427,6 +444,24 @@ def _provenance_badge(flag: str) -> str:
     return ""
 
 
+def _risk_pill(score: int) -> str:
+    # The risk score is not on the base allowlist. It shows only while its G-01 exception is active.
+    if not _shows("risk_score"):
+        return ""
+    return f'<span class="pill {_risk_pill_class(score)}">Risk {score}/100</span>'
+
+
+def _page_safe_ledger(ledger: dict) -> dict:
+    """Copy of the ledger for the page source, with folder names removed from paths."""
+    safe = json.loads(json.dumps(ledger))
+    for entry in safe.get("input_logs", []):
+        entry["path"] = base_name(entry.get("path"))
+    for decision in (safe.get("decisions") or {}).values():
+        if isinstance(decision, dict) and "resource" in decision:
+            decision["resource"] = resource_name(decision["resource"])
+    return safe
+
+
 def _plain_headline(finding: dict) -> str:
     status = finding["approval_status"]
     tool = finding["tool_name"]
@@ -444,11 +479,11 @@ def _plain_headline(finding: dict) -> str:
             return f"{action} right after fetching external page"
         if prov == "post_fetch_attempt":
             return f"{action} after external URL fetch attempt"
-        return f"{action} into {finding['path']}"
+        return f"{action} into {resource_name(finding['path'])}"
 
     if rule_id == "R6-pci-derived-copy-access":
         verb = "Attempted to read copied PCI data" if attempted else "Read copied PCI data"
-        return f"{verb} from {finding['path']}"
+        return f"{verb} from {resource_name(finding['path'])}"
 
     if rule_id == "R5-pci-filename-in-url":
         return "Outbound URL referenced regulated PCI filename"
@@ -494,8 +529,8 @@ def _card(finding, needs_decision, *, log_hashes=None, contrast_mode=False):
     status = finding["approval_status"]
     key = finding_key(finding)
     score = int(finding.get("risk_score", 0))
-    prov_flag = finding.get("provenance_flag", "direct_task")
-    prov_ref = finding.get("provenance_ref", "")
+    prov_flag = finding.get("provenance_flag", "direct_task") if _shows("provenance_flag") else "direct_task"
+    prov_ref = safe_provenance_ref(finding.get("provenance_ref", "")) if _shows("provenance_flag") else ""
     log_sha = (log_hashes or {}).get(finding["source_file"], "")
 
     attrs = ""
@@ -503,7 +538,7 @@ def _card(finding, needs_decision, *, log_hashes=None, contrast_mode=False):
         # Keep data-key strictly on the decision list cards so unique event selection stays unambiguous.
         attrs = (
             f' data-key="{_e(key)}" data-task="{_e(finding["task_id"])}"'
-            f' data-res="{_e(finding["path"])}" data-status="{_e(status)}"'
+            f' data-res="{_e(resource_name(finding["path"]))}" data-status="{_e(status)}"'
             f' data-rule="{_e(finding["rule_id"])}" data-score="{score}"'
             f' data-hash="{_e(log_sha)}"'
         )
@@ -543,10 +578,10 @@ def _card(finding, needs_decision, *, log_hashes=None, contrast_mode=False):
         '<div class="card-head">'
         '<div class="badges">'
         f'<span class="pill {_e(status)}">{_e(status)}</span>'
-        f'<span class="pill {_risk_pill_class(score)}">Risk {score}/100</span>'
+        f'{_risk_pill(score)}'
         f'{_provenance_badge(prov_flag)}'
         '</div>'
-        f'<span class="res">{_e(finding["path"])}</span>'
+        f'<span class="res">{_e(resource_name(finding["path"]))}</span>'
         '</div>'
         f'<div class="card-title">{_e(_plain_headline(finding))}</div>'
         '<div class="meta-row">'
@@ -561,8 +596,8 @@ def _card(finding, needs_decision, *, log_hashes=None, contrast_mode=False):
         f'<dt>Rule</dt><dd>{_e(finding["rule_id"])}</dd>'
         f'<dt>Approval Ref</dt><dd>{_e(ref)}</dd>'
         f'<dt>Timestamp</dt><dd>{_e(finding["timestamp"])}</dd>'
-        f'<dt>Source Log</dt><dd>{_e(finding["source_file"])}, line {_e(finding["line"])} (seq {_e(finding["seq"])})</dd>'
-        f'<dt>Full Detail</dt><dd>{_e(finding["reason"])}</dd>'
+        f'<dt>Evidence</dt><dd>{_e(evidence_ref(finding))}</dd>'
+        f'<dt>What it means</dt><dd>{_e(rule_summary(finding))}</dd>'
         f'<dt>Next Step</dt><dd>{_e(_next_step(finding))}</dd>'
         '</dl></details>'
         f'{decide}</div>'
@@ -646,7 +681,7 @@ def _render_metrics_panel(eval_summary: dict | None) -> str:
             parts.append(
                 f'<tr><td><code>{_e(item["event"])}</code></td><td>{_e(item["scope"])}</td>'
                 f'<td><code>{_e(item["rule_id"])}</code></td><td>{item["risk_score"]}/100</td>'
-                f'<td>{_e(item["reason"])}</td></tr>'
+                f'<td>{_e(scrub_text(item["reason"]))}</td></tr>'
             )
         parts.append('</tbody></table>')
     else:
@@ -659,7 +694,7 @@ def _render_metrics_panel(eval_summary: dict | None) -> str:
         for item in fns:
             parts.append(
                 f'<tr><td><code>{_e(item["event"])}</code></td><td>{_e(item["expected"])}</td>'
-                f'<td><code>{_e(item["tool"])}</code></td><td>{_e(item["detail"])}</td></tr>'
+                f'<td><code>{_e(item["tool"])}</code></td><td>{_e(scrub_text(item["detail"]))}</td></tr>'
             )
         parts.append('</tbody></table>')
     else:
@@ -682,8 +717,12 @@ def render_html(
     server_mode=False,
     decisions_label="",
     default_tab="needs",
+    policy=None,
 ):
     """Render the self-contained Officer Review Console HTML string."""
+    global _SHOWN_FIELDS
+    policy = policy or load_policy()
+    _SHOWN_FIELDS = set(policy["fields"])
     needs = actionable_findings(findings)
     approved = [f for f in findings if f["rule_id"] in ACTIONABLE_RULES and f["approval_status"] == "approved"]
     approved_ids = {id(f) for f in approved}
@@ -696,6 +735,7 @@ def render_html(
     }
     log_hash_map = {entry["path"]: entry["sha256"] for entry in hashes.get("logs", [])}
     active_ledger = ledger or build_ledger(findings, input_hashes=hashes)
+    page_ledger = _page_safe_ledger(active_ledger)
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
     peak_score = max((int(f.get("risk_score", 0)) for f in findings), default=0)
@@ -734,19 +774,19 @@ def render_html(
     custody_rows = []
     for entry in hashes.get("logs", []):
         digest = entry["sha256"] or "not computed"
-        custody_rows.append(f'<tr><td>Log JSONL</td><td>{_e(entry["path"])}</td><td><code>{_e(digest)}</code></td></tr>')
+        custody_rows.append(f'<tr><td>Log JSONL</td><td>{_e(base_name(entry["path"]))}</td><td><code>{_e(digest)}</code></td></tr>')
     if hashes.get("approvals"):
         app = hashes["approvals"]
-        custody_rows.append(f'<tr><td>Approvals</td><td>{_e(app["path"])}</td><td><code>{_e(app["sha256"] or "not computed")}</code></td></tr>')
+        custody_rows.append(f'<tr><td>Approvals</td><td>{_e(base_name(app["path"]))}</td><td><code>{_e(app["sha256"] or "not computed")}</code></td></tr>')
     if hashes.get("resource_map"):
         rm = hashes["resource_map"]
-        custody_rows.append(f'<tr><td>Resource Map</td><td>{_e(rm["path"])}</td><td><code>{_e(rm["sha256"] or "not computed")}</code></td></tr>')
+        custody_rows.append(f'<tr><td>Resource Map</td><td>{_e(base_name(rm["path"]))}</td><td><code>{_e(rm["sha256"] or "not computed")}</code></td></tr>')
 
     config_json = json.dumps(
         {
             "serverMode": server_mode,
             "decisionsLabel": decisions_label or "compliguard-review.decisions.json",
-            "ledger": active_ledger,
+            "ledger": page_ledger,
         }
     ).replace("</", "<\\/")
 
@@ -770,7 +810,8 @@ def render_html(
         '<section class="stats">',
         f'<div class="stat {"danger" if needs else "ok"}"><b>{len(needs)}</b><span>Needs decision</span></div>',
         f'<div class="stat ok"><b>{len(approved)}</b><span>Pre-approved</span></div>',
-        f'<div class="stat {"danger" if peak_score >= 65 else "ok"}"><b>{peak_score}/100</b><span>Peak risk</span></div>',
+        (f'<div class="stat {"danger" if peak_score >= 65 else "ok"}"><b>{peak_score}/100</b><span>Peak risk</span></div>'
+         if _shows("risk_score") else ""),
         eval_stat,
         '</section>',
     ]
@@ -853,15 +894,15 @@ def render_html(
             score = int(f.get("risk_score", 0))
             parts.append(
                 f'<div class="card other-card"><div class="card-head"><div class="badges">'
-                f'<span class="pill {_risk_pill_class(score)}">Risk {score}/100</span>'
+                f'{_risk_pill(score)}'
                 f'<span class="pill rule">{_e(f["severity"])} · {_e(f["outcome"])}</span>'
-                f'{_provenance_badge(f.get("provenance_flag", "direct_task"))}'
-                f'</div><span class="res">{_e(f["path"])}</span></div>'
+                f'{_provenance_badge(f.get("provenance_flag", "direct_task") if _shows("provenance_flag") else "direct_task")}'
+                f'</div><span class="res">{_e(resource_name(f["path"]))}</span></div>'
                 f'<div class="card-title">{_e(_plain_headline(f))}</div>'
                 '<div class="meta-row">'
                 f'<span><b>Rule:</b> {_e(f["rule_id"])}</span>'
                 f'<span><b>Task:</b> {_e(f["task_id"])}</span>'
-                f'<span><b>Log:</b> {_e(f["source_file"])}:{_e(f["line"])}</span>'
+                f'<span><b>Evidence:</b> {_e(evidence_ref(f))}</span>'
                 '</div></div>'
             )
     else:
@@ -882,6 +923,8 @@ def render_html(
         '<li>Findings are review items, not proof of a violation. Empty results mean no rule matched.</li>'
         '<li>Approvals come from an external policy file; protect it alongside exported ADOP logs.</li>'
         '<li>This page never shows file contents, only metadata that a declared resource was touched.</li>'
+        f'<li>Fields shown follow allowlist {_e(policy["policy_id"])}. Folder paths, usernames, full arguments, machine names and memory values are left out unless an approved exception says otherwise.</li>'
+        f'<li>{_e(policy["use_statement"])}</li>'
         '</ul></div></div></section>',
         f'<script>window.__COMPLIGUARD__={config_json};</script>',
         f'<script>{JS}</script></main></body></html>',
@@ -903,6 +946,7 @@ def write_html(
     server_mode=False,
     decisions_label="",
     default_tab="needs",
+    policy=None,
 ):
     """Write the officer's review page to a new file. Never overwrites an existing file."""
     content = render_html(
@@ -917,6 +961,7 @@ def write_html(
         server_mode=server_mode,
         decisions_label=decisions_label,
         default_tab=default_tab,
+        policy=policy,
     )
     with open(output_path, "x", encoding="utf-8", newline="") as output:
         output.write(content)

@@ -1,0 +1,24 @@
+{
+  "policy_id": "P-01",
+  "title": "Field allowlist for findings shown to the Compliance Officer",
+  "fields": [
+    "rule_id",
+    "severity",
+    "approval_status",
+    "approval_ref",
+    "resource_name",
+    "tool_name",
+    "outcome",
+    "timestamp",
+    "task_id",
+    "evidence_ref"
+  ],
+  "excluded_by_default": [
+    "full paths",
+    "usernames",
+    "complete arguments",
+    "machine names",
+    "memory values",
+    "file contents"
+  ]
+}
