@@ -1,0 +1,41 @@
+{
+  "policy_id": "G-01",
+  "owner_role": "Privacy and Governance Owner",
+  "owner_name": "Rafay Khan",
+  "use_statement": "Findings are used for attestation decisions only. They are not used to evaluate developers.",
+  "decisions": [
+    {
+      "id": "G01-001",
+      "field": "risk_score",
+      "recipient": "Compliance Officer",
+      "approved_by": "Rafay Khan",
+      "approved_on": "2026-12-10",
+      "expires_on": "2027-06-30",
+      "privacy_consequence": "A derived number with no personal data. It shows how the tool ranks a finding.",
+      "reason": "Instructor feedback asked for a numeric risk score so the officer can prioritize findings.",
+      "status": "approved"
+    },
+    {
+      "id": "G01-002",
+      "field": "risk_factors",
+      "recipient": "Compliance Officer",
+      "approved_by": "Rafay Khan",
+      "approved_on": "2026-12-10",
+      "expires_on": "2027-06-30",
+      "privacy_consequence": "Short fixed labels explaining the score. No personal data and no values from the logs.",
+      "reason": "The officer needs to see why a finding scored high or low.",
+      "status": "approved"
+    },
+    {
+      "id": "G01-003",
+      "field": "provenance_flag",
+      "recipient": "Compliance Officer",
+      "approved_by": "Rafay Khan",
+      "approved_on": "2026-12-10",
+      "expires_on": "2027-06-30",
+      "privacy_consequence": "One of three fixed labels. It shows whether a fetch came earlier in the same task. No URL or content is included.",
+      "reason": "Instructor feedback asked for a provenance flag on each finding.",
+      "status": "approved"
+    }
+  ]
+}

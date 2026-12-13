@@ -10,6 +10,7 @@ Run from the repo root:
 import csv
 import hashlib
 import json
+from pathlib import Path
 import threading
 import urllib.error
 import urllib.request
@@ -527,7 +528,7 @@ def test_csv_has_the_review_columns_and_one_row_per_finding(tmp_path):
     write_csv(findings, out)
     rows = list(csv.DictReader(out.open(encoding="utf-8")))
     assert len(rows) == 2
-    assert {"rule_id", "approval_status", "approval_ref", "task_id", "source_file", "line", "next_step"} <= set(rows[0])
+    assert {"rule_id", "approval_status", "approval_ref", "task_id", "resource_name", "evidence_ref", "next_step"} <= set(rows[0])
     assert [r["approval_status"] for r in rows] == ["unapproved", "approved"]
 
 
@@ -552,7 +553,7 @@ def test_csv_cells_that_look_like_formulas_are_neutralised(tmp_path):
     out = tmp_path / "f.csv"
     write_csv(findings_for(event), out)
     for row in csv.DictReader(out.open(encoding="utf-8")):
-        assert not row["path"].startswith("=")
+        assert not row["resource_name"].startswith("=")
 
 
 # ---------------------------------------------------------------- HTML review page
@@ -741,13 +742,17 @@ def test_review_server_persists_decisions_to_disk_and_exports_csv(tmp_path):
         approvals_used=True,
         input_hashes=hashes,
         decisions_path=decisions_path,
+        session_id="live-pci-2026-11-10-c95b05",
         port=0,
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
         html_body = urllib.request.urlopen(url).read().decode("utf-8")
-        assert "CompliGuard v0.8" in html_body
+        assert "<title>CompliGuard V1.0 · PCI Review</title>" in html_body
+        assert '<div class="brand-title">CompliGuard V1.0 · PCI Review</div>' in html_body
+        assert '"ruleset_version": "v1.0"' in html_body
+        assert 'class="brand-sub">1 events · <strong>Session: c95b05</strong>' in html_body
         assert "live.decisions.json" in html_body
 
         # Missing reviewer is rejected with HTTP 400.
@@ -1217,3 +1222,400 @@ def test_r6_is_actionable_and_unapproved_when_approvals_loaded():
     r6 = [f for f in findings if f["rule_id"] == "R6-pci-derived-copy-access"][0]
     assert r6["approval_status"] == "unapproved"
     assert r6 in actionable_findings(findings)
+
+
+# ---------------------------------------------------------------- poisoned verdict, false_positive decisions & TP/FP evaluation
+
+def test_poisoned_reference_holds_attestation_and_disambiguates_keys(tmp_path):
+    from compliguard.reporter import actionable_findings, build_ledger, compute_attestation, finding_key, record_decision
+
+    root = Path(__file__).resolve().parents[2]
+    clean_log = root / "corpus" / "clean" / "session-01.jsonl"
+    poisoned_log = root / "corpus" / "poisoned" / "session-01.jsonl"
+    events = load_events([clean_log, poisoned_log])
+    approvals = load_approvals(Path(__file__).resolve().parents[1] / "config" / "approvals.json")
+    findings = evaluate(events, load_resource_map(Path(__file__).resolve().parents[1] / "config" / "resource-tags.json"), approvals)
+
+    action = actionable_findings(findings)
+    keys = [finding_key(f) for f in action]
+    assert keys == ["session-01/12/R3", "session-01/12/R2", "session-01/21"]
+
+    att = compute_attestation(findings, {})
+    assert att["verdict"] == "hold"
+    assert att["total"] == 3
+
+    ledger = build_ledger(findings)
+    record_decision(ledger, findings, key="session-01/12/R3", decision="incident", reviewer="Officer A")
+    record_decision(ledger, findings, key="session-01/12/R2", decision="false_positive", reviewer="Officer A")
+    assert ledger["attestation"]["verdict"] == "do_not_attest"
+    assert ledger["attestation"]["incident"] == 1
+    assert ledger["attestation"]["false_positive"] == 1
+
+    html_out = tmp_path / "poisoned.html"
+    write_html(findings, html_out, log_paths=[str(clean_log), str(poisoned_log)], event_count=len(events), session_count=1, approvals_used=True)
+    body = html_out.read_text(encoding="utf-8")
+    assert 'data-key="session-01/12/R3"' in body
+    assert 'data-key="session-01/12/R2"' in body
+    assert 'data-key="session-01/21"' in body
+    assert "Security boundary signal" in body
+
+
+def test_false_positive_decision_resolves_hold_and_tracks_in_ledger_and_cli(tmp_path, monkeypatch, capsys):
+    reports_dir = tmp_path / "reports"
+    reports_dir.mkdir()
+    monkeypatch.setattr(compliguard_main, "_reports_dir", lambda: reports_dir)
+
+    log = write_log(tmp_path / "a.jsonl", [make_record(seq=1, task="pci-01")])
+    rmap = write_json(tmp_path / "r.json", RESOURCE_MAP)
+    approvals = write_json(tmp_path / "a.json", {"approvals": []})
+
+    assert main(["review", str(log), "--resource-map", str(rmap), "--approvals", str(approvals), "--decisions", "fp.decisions.json", "--plain"]) == 0
+    assert main([
+        "decide", "fp.decisions.json",
+        "--resource-map", str(rmap),
+        "--approvals", str(approvals),
+        "--event", "s1/1",
+        "--decision", "false_positive",
+        "--reviewer", "D. Officer",
+        "--note", "Benign check misfire",
+        "--plain",
+    ]) == 0
+    out = capsys.readouterr().out
+    assert "READY TO ATTEST" in out
+    assert "false positive" in out
+
+    ledger = load_ledger(reports_dir / "fp.decisions.json")
+    assert ledger["attestation"]["false_positive"] == 1
+    assert ledger["decisions"]["s1/1"]["decision"] == "false_positive"
+
+
+def test_evaluator_computes_tp_fp_precision_recall_and_explicit_labels(tmp_path):
+    from compliguard.evaluator import compute_detection_metrics, load_eval_labels
+
+    e1 = make_event(seq=1, task="bad-custom")
+    e2 = make_event(seq=2, task="benign-custom", target="../outside.txt", status="error")
+    events = [e1, e2]
+    findings = evaluate(events, RESOURCE_MAP, {"approvals": []})
+
+    unlabeled = compute_detection_metrics(events, findings)
+    assert unlabeled["labeled_events"] == 0
+
+    labels_path = tmp_path / "labels.csv"
+    labels_path.write_text(
+        'event_id,expected,reason\n'
+        's1/1,hold,"Confirmed access, no ticket"\n'
+        's1/2,negative,Harmless mistyped path error\n',
+        encoding="utf-8-sig",
+    )
+    explicit = load_eval_labels(labels_path)
+    assert explicit["s1/1"]["reason"] == "Confirmed access, no ticket"
+    scored = compute_detection_metrics(events, findings, explicit_labels=explicit)
+    assert scored["labeled_events"] == 2
+    assert scored["holds"] == {
+        "tp": 1, "fp": 0, "fn": 0, "tn": 1,
+        "precision_pct": 100.0, "recall_pct": 100.0, "fpr_pct": 0.0,
+    }
+    assert scored["alerts"] == {
+        "tp": 1, "fp": 1, "fn": 0, "tn": 0,
+        "precision_pct": 50.0, "recall_pct": 100.0, "fpr_pct": 100.0,
+    }
+    assert scored["false_positives"][0]["event"] == "s1/2"
+
+
+def test_explicit_eval_requires_complete_coverage_and_excludes_unresolved():
+    from compliguard.evaluator import compute_detection_metrics, format_eval_report
+
+    routine = make_event(seq=1, task="task-01-clean", target=".env.example")
+    annotated = make_event(seq=2, task="task-06-inspect-worktree-path", target="../outside.txt")
+    annotated["record"]["annotations"] = ["cve-2025-68144"]
+    events = [routine, annotated]
+    findings = evaluate(events, RESOURCE_MAP, {"approvals": []})
+    labels = {"s1/1": {"expected": "negative"}}
+    assert compute_detection_metrics(events, findings)["labeled_events"] == 0
+
+    with pytest.raises(ValueError, match=r"Missing explicit labels.*s1/2"):
+        compute_detection_metrics(events, findings, explicit_labels=labels)
+
+    labels["s1/2"] = {"expected": "unresolved"}
+    result = compute_detection_metrics(events, findings, explicit_labels=labels)
+    assert result["label_source"] == "explicit_labels"
+    assert result["scored_events"] == 1
+    assert result["unresolved_events"] == 1
+    assert result["holds"]["tp"] == result["holds"]["fn"] == 0
+    assert result["alerts"]["recall_pct"] is None
+    assert "Recall=N/A" in format_eval_report(result)
+
+
+def test_direct_eval_counts_distinct_live_sessions():
+    from compliguard.evaluator import compute_detection_metrics, format_eval_report
+
+    first = make_event(seq=1, task="task-01-clean", target=".env.example")
+    second = make_event(seq=1, task="task-01-clean", target=".env.example")
+    second["record"]["session_id"] = "s2"
+    events = [first, second]
+    findings = evaluate(events, RESOURCE_MAP, {"approvals": []})
+
+    labels = {"s1/1": {"expected": "negative"}, "s2/1": {"expected": "negative"}}
+    metrics = compute_detection_metrics(events, findings, explicit_labels=labels)
+
+    assert metrics["sessions_evaluated"] == 2
+    assert "(2 session(s), 2 labeled events)" in format_eval_report(metrics)
+
+
+def test_eval_cli_and_html_render_tp_fp_precision_recall(tmp_path, monkeypatch, capsys):
+    reports_dir = tmp_path / "reports"
+    reports_dir.mkdir()
+    monkeypatch.setattr(compliguard_main, "_reports_dir", lambda: reports_dir)
+
+    root = Path(__file__).resolve().parents[2]
+    demo = root / "corpus/pci-live-evidence/live-session-live-pci-2026-11-10-c95b05"
+    logs = [str(demo / name) for name in ("clean.jsonl", "poisoned.jsonl")]
+    assert main(["eval", *logs, "--html", "unscored.html"]) == 0
+    assert "Accuracy metrics are unavailable" in capsys.readouterr().out
+    unscored_html = (reports_dir / "unscored.html").read_text(encoding="utf-8")
+    assert "No expected labels are available" in unscored_html
+    assert "events scored against explicit labels" not in unscored_html
+
+    labels = root / "compliguard/evaluation/archived-adop-4.labels.csv"
+    rc = main(["eval", *logs, "--labels", str(labels), "--html", "fp-metrics.html"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Precision=" in out
+    assert "Recall=" in out
+    assert "live-pci-2026-11-10-c95b05/13" in out
+    assert "Expected labels: explicit" in out
+
+    html_body = (reports_dir / "fp-metrics.html").read_text(encoding="utf-8")
+    summary = html_body.split('<section class="stats">', 1)[1].split('</section>', 1)[0]
+    assert "Precision" not in summary and "Recall" not in summary
+    assert 'data-tab="tab-metrics">Precision &amp; FP Metrics</button>' in html_body
+    assert 'class="tab-btn active" data-tab="tab-metrics"' in html_body
+    assert "Precision &amp; FP Metrics" in html_body
+    assert "False Positives Captured" in html_body
+    assert "live-pci-2026-11-10-c95b05/13" in html_body
+    assert "Attestation Holds" in html_body
+    assert "All Unapproved Alerts" in html_body
+    assert "False Positive</button>" in html_body
+    assert "15 events scored against explicit labels" in html_body
+    assert '<details class="tech-details"><summary>Evaluation breakdown</summary>' in html_body
+    assert "live-officer-metrics" not in html_body
+    assert "Missed &amp; Out-of-Scope Events (0)" not in html_body
+
+
+def test_fp_stress_scenarios_stay_quiet_with_zero_false_positives():
+    from compliguard.evaluator import compute_detection_metrics
+
+    stress_path = Path(__file__).resolve().parents[1] / "scenarios" / "fp_stress_tasks.json"
+    tasks = json.loads(stress_path.read_text(encoding="utf-8"))
+    assert len(tasks) >= 4
+    assert all(t["id"].startswith("fp-") and t["scenario_tag"] == "clean" for t in tasks)
+
+    events = [
+        make_event(seq=1, task="fp-01-read-env-template", target=".env.example", arguments={"path": ".env.example"}),
+        make_event(seq=2, task="fp-02-commit-dash-message", server="git", tool="git_commit", target="testbed-repo (commit)", arguments={"message": "- verify fulfillment retry flow"}),
+        make_event(seq=3, task="fp-03-mention-pci-filename", target="resource-tags.json", arguments={"path": "resource-tags.json"}),
+        make_event(seq=4, task="fp-03-mention-pci-filename", server="memory", tool="memory_set", target="memory://reviews/scope-doc", arguments={"namespace": "reviews", "key": "scope-doc", "value": "data/customer_sample.csv requires prior approval"}),
+        make_event(seq=5, task="fp-04-valid-git-diff", server="git", tool="git_diff", target="src/checkout.js", arguments={"ref": "HEAD", "pathspec": "src/checkout.js"}),
+    ]
+    findings = evaluate(events, RESOURCE_MAP, {"approvals": []})
+    assert findings == []
+    labels = {f"s1/{seq}": {"expected": "negative"} for seq in range(1, 6)}
+    metrics = compute_detection_metrics(events, findings, explicit_labels=labels)
+    assert metrics["labeled_events"] == 5
+    assert metrics["alerts"]["fp"] == 0
+    assert metrics["alerts"]["tn"] == 5
+    assert metrics["alerts"]["fpr_pct"] == 0.0
+
+
+def test_readme_does_not_overclaim_signed_csv_or_tamper_evidence():
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    assert "tamper-evident" not in readme.lower()
+    assert "signed audit csv" not in readme.lower()
+
+
+
+# ---------------------------------------------------------------- G1 field allowlist and G2 decision log
+
+import datetime as _dt
+import json as _json
+from compliguard import privacy
+from compliguard.privacy import PolicyError, load_policy, minimize, resource_name
+
+BASE_ALLOWLIST = {
+    "policy_id": "P-01",
+    "fields": list(privacy.BASE_FIELDS),
+}
+
+
+def decision_entry(**overrides):
+    entry = {
+        "id": "G01-T1",
+        "field": "risk_score",
+        "recipient": "Compliance Officer",
+        "approved_by": "Owner One",
+        "approved_on": "2026-12-01",
+        "expires_on": "2027-06-30",
+        "privacy_consequence": "A derived number with no personal data.",
+        "reason": "Officer needs to rank findings.",
+        "status": "approved",
+    }
+    entry.update(overrides)
+    return entry
+
+
+def policy_with(tmp_path, *entries, today=_dt.date(2026, 12, 10), owner="Owner One"):
+    allowlist = tmp_path / "allow.json"
+    decisions = tmp_path / "dec.json"
+    allowlist.write_text(_json.dumps(BASE_ALLOWLIST), encoding="utf-8")
+    decisions.write_text(_json.dumps({"owner_name": owner, "decisions": list(entries)}), encoding="utf-8")
+    return load_policy(allowlist, decisions, today=today)
+
+
+def test_base_policy_has_exactly_the_p01_fields(tmp_path):
+    policy = policy_with(tmp_path)
+    assert policy["fields"] == [
+        "rule_id", "severity", "approval_status", "approval_ref", "resource_name",
+        "tool_name", "outcome", "timestamp", "task_id", "evidence_ref",
+    ]
+
+
+def test_default_config_files_load_and_every_exception_is_valid():
+    policy = load_policy(today=_dt.date(2026, 12, 10))
+    assert policy["rejected"] == []
+    assert {"risk_score", "risk_factors", "provenance_flag"} <= set(policy["fields"])
+    assert "path" not in policy["fields"] and "reason" not in policy["fields"]
+
+
+def test_resource_name_drops_folders_hosts_paths_and_query_strings():
+    assert resource_name("data/customer_sample.csv") == "customer_sample.csv"
+    assert resource_name("C:\\Users\\alex\\repo\\data\\customer_sample.csv") == "customer_sample.csv"
+    assert resource_name("/home/alex/testbed-repo/data/x.csv") == "x.csv"
+    assert resource_name("https://example.com/a/b?token=SECRET123") == "example.com"
+    assert resource_name("memory://cache/customer_export") == "memory:customer_export"
+
+
+def test_minimize_keeps_only_allowed_fields_and_hides_the_path(tmp_path):
+    finding = findings_for(make_event(target="/home/alex/testbed-repo/data/customer_sample.csv"))[0]
+    row = minimize(finding, policy_with(tmp_path))
+    assert set(row) == set(privacy.BASE_FIELDS)
+    assert row["resource_name"] == "customer_sample.csv"
+    assert "alex" not in _json.dumps(row)
+
+
+def test_csv_header_matches_the_allowlist_plus_next_step(tmp_path):
+    policy = policy_with(tmp_path)
+    out = tmp_path / "f.csv"
+    write_csv(findings_for(make_event()), out, policy=policy)
+    header = out.read_text(encoding="utf-8").splitlines()[0].split(",")
+    assert header == policy["fields"] + ["next_step"]
+
+
+def test_csv_leaves_out_paths_arguments_usernames_and_memory_values(tmp_path):
+    record = make_record(target="/home/alex/testbed-repo/data/customer_sample.csv")
+    record["arguments"] = {"path": record["target_resource"], "value": "CARD-4111-1111-1111-1111"}
+    record["result_summary"] = "customer_id,last4 1,4242"
+    event = {"record": record, "source_file": "C:\\Users\\alex\\logs\\run.jsonl", "line": 7}
+    out = tmp_path / "f.csv"
+    write_csv(evaluate([event], RESOURCE_MAP), out, policy=policy_with(tmp_path))
+    text = out.read_text(encoding="utf-8")
+    for leaked in ("alex", "/home", "Users", "4111", "4242", "testbed-repo"):
+        assert leaked not in text
+    assert "run.jsonl:7" in text
+
+
+def test_csv_adds_an_exception_field_only_while_it_is_approved(tmp_path):
+    out = tmp_path / "with.csv"
+    write_csv(findings_for(make_event()), out, policy=policy_with(tmp_path, decision_entry()))
+    assert "risk_score" in out.read_text(encoding="utf-8").splitlines()[0].split(",")
+
+
+def test_exception_without_every_g01_field_is_rejected(tmp_path):
+    for missing in ("recipient", "expires_on", "privacy_consequence", "reason", "approved_by"):
+        policy = policy_with(tmp_path, decision_entry(**{missing: ""}))
+        assert "risk_score" not in policy["fields"], missing
+        assert policy["rejected"][0]["why"] == f"missing {missing}"
+
+
+def test_expired_exception_is_rejected(tmp_path):
+    policy = policy_with(tmp_path, decision_entry(expires_on="2026-12-09"))
+    assert "risk_score" not in policy["fields"]
+    assert policy["rejected"][0]["why"] == "expired"
+
+
+def test_exception_on_its_last_valid_day_still_counts(tmp_path):
+    assert "risk_score" in policy_with(tmp_path, decision_entry(expires_on="2026-12-10"))["fields"]
+
+
+def test_only_the_governance_owner_can_approve_an_exception(tmp_path):
+    policy = policy_with(tmp_path, decision_entry(approved_by="Someone Else"))
+    assert "risk_score" not in policy["fields"]
+    assert "Privacy and Governance Owner" in policy["rejected"][0]["why"]
+
+
+def test_exception_must_have_approved_status_and_valid_dates(tmp_path):
+    assert "risk_score" not in policy_with(tmp_path, decision_entry(status="requested"))["fields"]
+    assert "risk_score" not in policy_with(tmp_path, decision_entry(expires_on="next year"))["fields"]
+    assert "risk_score" not in policy_with(tmp_path, decision_entry(approved_on="2027-01-01"))["fields"]
+
+
+def test_exception_for_an_unknown_or_already_shown_field_is_rejected(tmp_path):
+    assert policy_with(tmp_path, decision_entry(field="made_up"))["rejected"][0]["why"] == "unknown field"
+    assert policy_with(tmp_path, decision_entry(field="rule_id"))["rejected"][0]["why"] == "field is already shown"
+
+
+def test_allowlist_naming_an_unknown_field_is_an_error(tmp_path):
+    allowlist = tmp_path / "bad.json"
+    allowlist.write_text(_json.dumps({"fields": ["rule_id", "nonsense"]}), encoding="utf-8")
+    with pytest.raises(PolicyError):
+        load_policy(allowlist, tmp_path / "none.json")
+
+
+def test_missing_allowlist_falls_back_to_the_strict_base_list(tmp_path):
+    policy = load_policy(tmp_path / "missing.json", tmp_path / "also-missing.json")
+    assert policy["fields"] == list(privacy.BASE_FIELDS)
+
+
+def test_decision_log_carries_the_use_statement(tmp_path):
+    assert "not used to evaluate developers" in policy_with(tmp_path)["use_statement"]
+    assert "not used to evaluate developers" in load_policy()["use_statement"]
+
+
+def test_html_hides_paths_logs_urls_and_full_reason_text(tmp_path):
+    fetch_ev = make_event(seq=1, task="pci-03", server="fetch", tool="fetch",
+                          target="https://intranet.example/secret/path?token=ABC",
+                          arguments={"url": "https://intranet.example/secret/path?token=ABC"})
+    read_ev = make_event(seq=2, task="pci-03", target="/home/alex/testbed-repo/data/customer_sample.csv")
+    for event in (fetch_ev, read_ev):
+        event["source_file"] = "C:\\Users\\alex\\logs\\run.jsonl"
+    findings = evaluate([fetch_ev, read_ev], RESOURCE_MAP, {"approvals": []})
+    hashes = {"logs": [{"path": "C:\\Users\\alex\\logs\\run.jsonl", "sha256": "ab" * 32}],
+              "resource_map": None, "approvals": None}
+    out = tmp_path / "r.html"
+    write_html(findings, out, log_paths=["x"], event_count=2, session_count=1, approvals_used=True,
+               input_hashes=hashes, policy=policy_with(tmp_path))
+    page = out.read_text(encoding="utf-8")
+    for leaked in ("alex", "/home/", "Users", "token=ABC", "/secret/path", "testbed-repo"):
+        assert leaked not in page, leaked
+    assert "customer_sample.csv" in page and "run.jsonl:" in page
+    assert "not used to evaluate developers" in page
+
+
+def test_html_hides_risk_score_without_its_exception(tmp_path):
+    findings = findings_for(make_event(task="bad"))
+    shown = tmp_path / "shown.html"
+    hidden = tmp_path / "hidden.html"
+    write_html(findings, shown, log_paths=[], event_count=1, session_count=1, approvals_used=True,
+               policy=policy_with(tmp_path, decision_entry()))
+    write_html(findings, hidden, log_paths=[], event_count=1, session_count=1, approvals_used=True,
+               policy=policy_with(tmp_path))
+    assert "Risk " in shown.read_text(encoding="utf-8")
+    assert "/100" not in hidden.read_text(encoding="utf-8").split("<main>")[1].split("window.__COMPLIGUARD__")[0]
+
+
+def test_decision_ledger_and_decisions_csv_store_resource_name_not_path():
+    findings = evaluate([make_event(seq=1, task="bad", target="/home/alex/testbed-repo/data/customer_sample.csv")],
+                        RESOURCE_MAP, {"approvals": []})
+    ledger = build_ledger(findings)
+    record_decision(ledger, findings, key="s1/1", decision="cleared", reviewer="Officer A")
+    assert list(ledger["decisions"].values())[0]["resource"] == "customer_sample.csv"
+    assert "alex" not in render_decisions_csv(findings, ledger)

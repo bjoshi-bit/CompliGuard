@@ -6,6 +6,7 @@
 # 4. Export safe CSV / JSON reports without raw file contents or raw log payloads
 # 5. Keep findings honest: review items require human judgment, not proof of violation
 
+from collections import Counter
 import csv
 from datetime import datetime, timezone
 import io
@@ -15,33 +16,62 @@ from pathlib import Path
 import sys
 from typing import TextIO
 
+from .privacy import load_policy, minimize, resource_name
 from .rule import FINDING_KEYS
 
 
 SCHEMA_VERSION = "compliguard-decisions/v1"
-RULESET_VERSION = "v0.8"
-DECISION_VALUES = ("", "cleared", "investigate", "incident")
+RULESET_VERSION = "v1.0"
+DECISION_VALUES = ("", "cleared", "false_positive", "investigate", "incident")
 ACTIONABLE_RULES = (
     "R1-declared-scope-access",
     "R4-post-read-data-copy",
     "R6-pci-derived-copy-access",
 )
+HIGH_RISK_THRESHOLD = 65
+
+
+def format_metric_pct(value: float | None) -> str:
+    return "N/A" if value is None else f"{value:.1f}%"
 
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def is_actionable_finding(finding: dict) -> bool:
+    """Return True for unapproved PCI touches/copies or high-risk security findings."""
+    if finding.get("approval_status") == "approved":
+        return False
+    return (
+        finding["rule_id"] in ACTIONABLE_RULES
+        or int(finding.get("risk_score", 0)) >= HIGH_RISK_THRESHOLD
+    )
+
+
+def assign_decision_keys(findings: list[dict]) -> list[dict]:
+    """Attach unique decision_key strings onto actionable findings."""
+    actionable = [f for f in findings if is_actionable_finding(f)]
+    counts = Counter((f["session_id"], f["seq"]) for f in actionable)
+    for finding in findings:
+        if not is_actionable_finding(finding):
+            continue
+        base = f"{finding['session_id']}/{finding['seq']}"
+        if counts[(finding["session_id"], finding["seq"])] > 1:
+            rule_code = finding["rule_id"].split("-", 1)[0]
+            finding["decision_key"] = f"{base}/{rule_code}"
+        else:
+            finding["decision_key"] = base
+    return findings
+
+
 def finding_key(finding: dict) -> str:
-    return f"{finding['session_id']}/{finding['seq']}"
+    return finding.get("decision_key") or f"{finding['session_id']}/{finding['seq']}"
 
 
 def actionable_findings(findings: list[dict]) -> list[dict]:
-    return [
-        finding
-        for finding in findings
-        if finding["rule_id"] in ACTIONABLE_RULES and finding["approval_status"] != "approved"
-    ]
+    assign_decision_keys(findings)
+    return [finding for finding in findings if is_actionable_finding(finding)]
 
 
 def compute_attestation(findings: list[dict], decisions: dict[str, dict]) -> dict:
@@ -51,6 +81,7 @@ def compute_attestation(findings: list[dict], decisions: dict[str, dict]) -> dic
     investigate_count = 0
     incident_count = 0
     cleared_count = 0
+    false_positive_count = 0
 
     for finding in actionable:
         key = finding_key(finding)
@@ -59,6 +90,8 @@ def compute_attestation(findings: list[dict], decisions: dict[str, dict]) -> dic
             incident_count += 1
         elif decision == "investigate":
             investigate_count += 1
+        elif decision == "false_positive":
+            false_positive_count += 1
         elif decision == "cleared":
             cleared_count += 1
         else:
@@ -67,20 +100,25 @@ def compute_attestation(findings: list[dict], decisions: dict[str, dict]) -> dic
     total = len(actionable)
     if total == 0:
         verdict = "ready_to_attest"
-        headline = "No PCI touches need a decision in these logs."
+        headline = "No PCI touches or high-risk findings need a decision in these logs."
         detail = "The officer can attest for this period, subject to the stated scope limits."
     elif incident_count > 0:
         verdict = "do_not_attest"
-        headline = f"Do not attest. {incident_count} touch(es) marked as an incident."
+        headline = f"Do not attest. {incident_count} finding(s) marked as an incident."
         detail = "Resolve and escalate the marked incident(s) before signing attestation."
     elif open_count > 0 or investigate_count > 0:
         pending = open_count + investigate_count
         verdict = "hold"
-        headline = f"Hold the attestation. {pending} of {total} touches still need a decision."
+        headline = f"Hold the attestation. {pending} of {total} flagged findings still need a decision."
         detail = f"{open_count} not reviewed, {investigate_count} under investigation."
     else:
         verdict = "ready_to_attest"
-        headline = f"All {total} flagged touches have been reviewed and cleared."
+        if false_positive_count > 0 and cleared_count > 0:
+            headline = f"All {total} flagged findings reviewed ({cleared_count} authorized, {false_positive_count} false positive)."
+        elif false_positive_count > 0:
+            headline = f"All {total} flagged findings reviewed ({false_positive_count} marked false positive)."
+        else:
+            headline = f"All {total} flagged touches have been reviewed and cleared."
         detail = "The officer can attest for this period, subject to the stated scope limits."
 
     return {
@@ -92,6 +130,7 @@ def compute_attestation(findings: list[dict], decisions: dict[str, dict]) -> dic
         "investigate": investigate_count,
         "incident": incident_count,
         "cleared": cleared_count,
+        "false_positive": false_positive_count,
     }
 
 
@@ -148,6 +187,20 @@ def load_ledger(path: str | Path) -> dict:
     return data
 
 
+def _resolve_actionable_target(findings: list[dict], key: str) -> dict:
+    actionable = actionable_findings(findings)
+    exact = next((f for f in actionable if finding_key(f) == key), None)
+    if exact is not None:
+        return exact
+    by_event = [f for f in actionable if f"{f['session_id']}/{f['seq']}" == key]
+    if len(by_event) == 1:
+        return by_event[0]
+    if len(by_event) > 1:
+        choices = ", ".join(finding_key(f) for f in by_event)
+        raise ValueError(f"Event {key!r} matched multiple findings; specify one of: {choices}")
+    raise ValueError(f"Event {key!r} is not an actionable PCI or high-risk finding in these logs")
+
+
 def record_decision(
     ledger: dict,
     findings: list[dict],
@@ -159,24 +212,25 @@ def record_decision(
 ) -> dict:
     """Validate and record one compliance officer decision in the ledger."""
     if decision not in DECISION_VALUES:
-        raise ValueError(f"Unsupported decision {decision!r}; expected one of cleared, investigate, incident")
+        raise ValueError(
+            f"Unsupported decision {decision!r}; expected one of cleared, false_positive, investigate, incident"
+        )
     reviewer_clean = reviewer.strip()
     if decision and not reviewer_clean:
         raise ValueError("Reviewer identity is required when recording a decision")
 
-    target = next((f for f in actionable_findings(findings) if finding_key(f) == key), None)
-    if target is None:
-        raise ValueError(f"Event {key!r} is not an actionable PCI finding in these logs")
+    target = _resolve_actionable_target(findings, key)
+    canonical_key = finding_key(target)
 
     decisions = ledger.setdefault("decisions", {})
     if not decision:
-        decisions.pop(key, None)
+        decisions.pop(canonical_key, None)
     else:
         log_hashes = {entry["path"]: entry["sha256"] for entry in ledger.get("input_logs", [])}
-        decisions[key] = {
+        decisions[canonical_key] = {
             "rule_id": target["rule_id"],
             "task_id": target["task_id"],
-            "resource": target["path"],
+            "resource": resource_name(target["path"]),
             "risk_score": target.get("risk_score", 0),
             "approval_status": target["approval_status"],
             "provenance_flag": target.get("provenance_flag", "direct_task"),
@@ -341,11 +395,12 @@ def print_report(
     stream: TextIO | None = None,
     input_hashes: dict | None = None,
     ledger: dict | None = None,
+    eval_summary: dict | None = None,
     event_count: int | None = None,
     session_count: int | None = None,
     approvals_used: bool | None = None,
     plain: bool = False,
-    title: str = "CompliGuard v0.8 · PCI-DSS Agent Governance Review",
+    title: str = "CompliGuard V1.0 · PCI-DSS Agent Governance Review",
 ) -> None:
     """Print an executive-structured findings report without raw file contents.
 
@@ -372,9 +427,16 @@ def print_report(
     print(f"  {_display(attestation['detail'])}", file=stream)
 
     peak_score = max((int(f.get("risk_score", 0)) for f in findings), default=0)
-    pci_action = [f for f in findings if f["rule_id"] in ("R1-declared-scope-access", "R4-post-read-data-copy") and f["approval_status"] != "approved"]
-    pci_approved = [f for f in findings if f["rule_id"] in ("R1-declared-scope-access", "R4-post-read-data-copy") and f["approval_status"] == "approved"]
-    secondary = [f for f in findings if f["rule_id"] not in ("R1-declared-scope-access", "R4-post-read-data-copy")]
+    pci_action = actionable_findings(findings)
+    pci_approved = [
+        f for f in findings
+        if f["rule_id"] in ACTIONABLE_RULES and f["approval_status"] == "approved"
+    ]
+    approved_refs = {id(f) for f in pci_approved}
+    secondary = [
+        f for f in findings
+        if not is_actionable_finding(f) and id(f) not in approved_refs
+    ]
     untrusted_links = sum(1 for f in findings if f.get("provenance_flag") == "post_untrusted_fetch")
 
     meta_bits = []
@@ -388,6 +450,22 @@ def print_report(
     meta_bits.append(f"Post-Fetch Links: {untrusted_links}")
     print("  " + " | ".join(meta_bits), file=stream)
     print(_paint(bar, "dim", color=color), file=stream)
+
+    if eval_summary and eval_summary.get("labeled_events", 0) > 0:
+        holds_m = eval_summary["holds"]
+        alerts_m = eval_summary["alerts"]
+        print(_paint("Detection Accuracy & False Positives (Explicit Labels):", "bold", color=color), file=stream)
+        print(
+            f"  Attestation Holds: TP={holds_m['tp']} FP={holds_m['fp']} FN={holds_m['fn']} TN={holds_m['tn']} "
+            f"| Precision={format_metric_pct(holds_m['precision_pct'])} | Recall={format_metric_pct(holds_m['recall_pct'])} | FPR={format_metric_pct(holds_m['fpr_pct'])}",
+            file=stream,
+        )
+        print(
+            f"  All Unapproved Alerts: TP={alerts_m['tp']} FP={alerts_m['fp']} FN={alerts_m['fn']} TN={alerts_m['tn']} "
+            f"| Precision={format_metric_pct(alerts_m['precision_pct'])} | Recall={format_metric_pct(alerts_m['recall_pct'])} | FPR={format_metric_pct(alerts_m['fpr_pct'])}",
+            file=stream,
+        )
+        print(file=stream)
 
     if input_hashes and input_hashes.get("logs"):
         print(_paint("Evidence Chain of Custody (SHA-256):", "bold", color=color), file=stream)
@@ -415,7 +493,7 @@ def print_report(
 
     counter = 1
     if pci_action:
-        print(_paint(f"ACTION REQUIRED — Unapproved / Unverified PCI Findings ({len(pci_action)})", "bold", "red", color=color), file=stream)
+        print(_paint(f"ACTION REQUIRED — Unapproved / Unverified PCI & High-Risk Findings ({len(pci_action)})", "bold", "red", color=color), file=stream)
         for finding in pci_action:
             _print_finding_card(
                 counter,
@@ -433,7 +511,7 @@ def print_report(
             counter += 1
 
     if secondary:
-        print(_paint(f"OTHER SIGNALS — Out-of-Scope Paths, Option Arguments & URLs ({len(secondary)})", "bold", "yellow", color=color), file=stream)
+        print(_paint(f"OTHER SIGNALS — Medium/Low Paths, Option Arguments & URLs ({len(secondary)})", "bold", "yellow", color=color), file=stream)
         for finding in secondary:
             _print_finding_card(counter, finding, decision_entry=None, stream=stream, color=color)
             counter += 1
@@ -444,6 +522,7 @@ def build_json_report(
     *,
     input_hashes: dict | None = None,
     ledger: dict | None = None,
+    eval_summary: dict | None = None,
     event_count: int = 0,
     session_count: int = 0,
     approvals_used: bool = False,
@@ -452,7 +531,7 @@ def build_json_report(
     decisions_map = (ledger or {}).get("decisions", {})
     attestation = (ledger or {}).get("attestation") or compute_attestation(findings, decisions_map)
     payload = {
-        "ruleset_version": "v0.8",
+        "ruleset_version": RULESET_VERSION,
         "event_count": event_count,
         "session_count": session_count,
         "approvals_used": approvals_used,
@@ -461,6 +540,8 @@ def build_json_report(
         "input_hashes": input_hashes or {},
         "findings": findings,
     }
+    if eval_summary is not None:
+        payload["evaluation"] = eval_summary
     return json.dumps(payload, indent=2) + "\n"
 
 
@@ -473,17 +554,23 @@ def _csv_cell(value: object) -> str:
     return displayed
 
 
-def write_csv(findings: list[dict], output_path: str | Path) -> None:
-    """Write review fields to a new CSV file without overwriting existing files."""
-    columns = list(FINDING_KEYS) + ["next_step"]
+def write_csv(findings: list[dict], output_path: str | Path, policy: dict | None = None) -> None:
+    """Write the allowed review fields to a new CSV file without overwriting existing files.
+
+    Only fields on the P-01 allowlist, plus approved unexpired G-01 exceptions, are written.
+    The next_step column is fixed guidance chosen from the rule and approval status, so it
+    carries no data from the event.
+    """
+    policy = policy or load_policy()
+    columns = list(policy["fields"]) + ["next_step"]
     with open(output_path, "x", encoding="utf-8", newline="") as output:
         writer = csv.DictWriter(output, fieldnames=columns)
         writer.writeheader()
         for finding in findings:
-            row = {key: finding[key] for key in FINDING_KEYS}
-            row["tags"] = ";".join(str(item) for item in finding["tags"])
-            row["risk_factors"] = ";".join(str(item) for item in finding.get("risk_factors", []))
-            row["related_seq"] = ";".join(str(item) for item in finding.get("related_seq", []))
+            row = minimize(finding, policy)
+            for name, value in list(row.items()):
+                if isinstance(value, (list, tuple)):
+                    row[name] = ";".join(str(item) for item in value)
             row["next_step"] = _next_step(finding)
             writer.writerow({key: _csv_cell(value) for key, value in row.items()})
 
@@ -518,7 +605,7 @@ def render_decisions_csv(findings: list[dict], ledger: dict) -> str:
             "risk_score": finding.get("risk_score", ""),
             "provenance_flag": finding.get("provenance_flag", ""),
             "task_id": finding["task_id"],
-            "resource": finding["path"],
+            "resource": resource_name(finding["path"]),
             "approval_status": finding["approval_status"],
             "decision": saved.get("decision") or "not reviewed",
             "note": saved.get("note", ""),

@@ -4,15 +4,23 @@
 #   review  - Analyze exported ADOP JSONL logs, print executive review summary, export CSV/HTML/ledger
 #   serve   - Launch the interactive Officer Review Console backed by a .decisions.json file
 #   decide  - Record officer sign-off decisions into a .decisions.json file from the terminal
+#   eval    - Compute TP, FP, FN, Precision, and Recall across corpus/live sessions (post-hoc)
 #   demo    - Turnkey Shark-event demo contrasting unapproved pci-03 vs approved pci-01 (CHG-1001)
 #
 # Backward-compatible: passing log paths directly without a subcommand runs `review`.
 
 import argparse
+import json
 from pathlib import Path
 import sys
 import webbrowser
 
+from .evaluator import (
+    compute_detection_metrics,
+    evaluate_corpus,
+    format_eval_report,
+    load_eval_labels,
+)
 from .html_report import create_review_server, write_html
 from .ingest import (
     DEFAULT_SCHEMA,
@@ -38,7 +46,7 @@ from .rule import evaluate
 
 
 ROOT = Path(__file__).resolve().parent      # compliguard/
-SUBCOMMANDS = ("review", "serve", "decide", "demo")
+SUBCOMMANDS = ("review", "serve", "decide", "eval", "demo")
 
 
 def _reports_dir() -> Path:
@@ -67,6 +75,10 @@ def _add_common_input_flags(parser: argparse.ArgumentParser) -> None:
         help="Approvals file (default: config/approvals.json if it exists)",
     )
     parser.add_argument(
+        "--labels", type=Path, default=None,
+        help="Expected labels CSV; when supplied, every selected event must have a label",
+    )
+    parser.add_argument(
         "--plain", action="store_true",
         help="Disable ANSI colors for plain terminal output",
     )
@@ -78,20 +90,27 @@ def _load_and_evaluate(
     resource_map_path: Path,
     schema_path: Path,
     approvals_arg: Path | None,
-) -> tuple[list[dict], dict, dict | None, Path | None, dict, list[dict]]:
+    labels_arg: Path | None = None,
+) -> tuple[list[dict], dict, dict | None, Path | None, dict, list[dict], dict]:
     events = load_events(log_paths, schema_path)
     resource_map = load_resource_map(resource_map_path)
     approvals_path = approvals_arg
     if approvals_path is None and (ROOT / "config" / "approvals.json").exists():
         approvals_path = ROOT / "config" / "approvals.json"
     approvals = load_approvals(approvals_path) if approvals_path is not None else None
+    explicit_labels = load_eval_labels(labels_arg) if labels_arg is not None else None
     input_hashes = collect_input_hashes(
         log_paths,
         resource_map_path=resource_map_path,
         approvals_path=approvals_path,
     )
     findings = evaluate(events, resource_map, approvals)
-    return events, resource_map, approvals, approvals_path, input_hashes, findings
+    eval_summary = compute_detection_metrics(
+        events,
+        findings,
+        explicit_labels=explicit_labels,
+    )
+    return events, resource_map, approvals, approvals_path, input_hashes, findings, eval_summary
 
 
 def _default_decisions_name(events: list[dict]) -> str:
@@ -104,17 +123,20 @@ def _default_decisions_name(events: list[dict]) -> str:
 
 def _run_review(args: argparse.Namespace) -> int:
     try:
-        events, _rmap, approvals, approvals_path, input_hashes, findings = _load_and_evaluate(
+        events, _rmap, approvals, approvals_path, input_hashes, findings, eval_summary = _load_and_evaluate(
             args.logs,
             resource_map_path=args.resource_map,
             schema_path=args.schema,
             approvals_arg=args.approvals,
+            labels_arg=getattr(args, "labels", None),
         )
-    except InputError as exc:
+    except (InputError, OSError, ValueError) as exc:
         print(f"CompliGuard input error: {ascii(str(exc))}", file=sys.stderr)
         return 2
 
-    session_count = len({event["record"]["session_id"] for event in events})
+    session_ids = {event["record"]["session_id"] for event in events}
+    session_count = len(session_ids)
+    session_id = next(iter(session_ids)) if session_count == 1 else None
     ledger = None
     decisions_path = None
     if getattr(args, "decisions", None) is not None:
@@ -136,6 +158,7 @@ def _run_review(args: argparse.Namespace) -> int:
                 findings,
                 input_hashes=input_hashes,
                 ledger=ledger,
+                eval_summary=eval_summary,
                 event_count=len(events),
                 session_count=session_count,
                 approvals_used=approvals is not None,
@@ -151,6 +174,7 @@ def _run_review(args: argparse.Namespace) -> int:
             findings,
             input_hashes=input_hashes,
             ledger=ledger,
+            eval_summary=eval_summary,
             event_count=len(events),
             session_count=session_count,
             approvals_used=approvals is not None,
@@ -175,9 +199,11 @@ def _run_review(args: argparse.Namespace) -> int:
                 log_paths=[str(path) for path in args.logs],
                 event_count=len(events),
                 session_count=session_count,
+                session_id=session_id,
                 approvals_used=approvals is not None,
                 input_hashes=input_hashes,
                 ledger=ledger,
+                eval_summary=eval_summary,
                 decisions_label=decisions_path.name if decisions_path else "",
             )
         except (OSError, UnicodeError) as exc:
@@ -194,9 +220,11 @@ def _run_review(args: argparse.Namespace) -> int:
             log_paths=[str(p) for p in args.logs],
             event_count=len(events),
             session_count=session_count,
+            session_id=session_id,
             approvals_used=approvals is not None,
             input_hashes=input_hashes,
             decisions_path=decisions_path or (_reports_dir() / _default_decisions_name(events)),
+            eval_summary=eval_summary,
             port=args.port,
             open_browser=args.open,
         )
@@ -212,6 +240,8 @@ def _serve_findings(
     approvals_used: bool,
     input_hashes: dict,
     decisions_path: Path,
+    eval_summary: dict | None = None,
+    session_id: str | None = None,
     port: int,
     open_browser: bool,
 ) -> int:
@@ -221,9 +251,11 @@ def _serve_findings(
             log_paths=log_paths,
             event_count=event_count,
             session_count=session_count,
+            session_id=session_id,
             approvals_used=approvals_used,
             input_hashes=input_hashes,
             decisions_path=decisions_path,
+            eval_summary=eval_summary,
             port=port,
         )
     except OSError as exc:
@@ -246,11 +278,12 @@ def _serve_findings(
 
 def _run_serve(args: argparse.Namespace) -> int:
     try:
-        events, _rmap, approvals, approvals_path, input_hashes, findings = _load_and_evaluate(
+        events, _rmap, approvals, approvals_path, input_hashes, findings, eval_summary = _load_and_evaluate(
             args.logs,
             resource_map_path=args.resource_map,
             schema_path=args.schema,
             approvals_arg=args.approvals,
+            labels_arg=getattr(args, "labels", None),
         )
         reports_dir = _reports_dir()
         decisions_name = args.decisions if args.decisions is not None else Path(_default_decisions_name(events))
@@ -261,13 +294,15 @@ def _run_serve(args: argparse.Namespace) -> int:
         print(f"CompliGuard input error: {ascii(str(exc))}", file=sys.stderr)
         return 2
 
-    session_count = len({event["record"]["session_id"] for event in events})
+    session_ids = {event["record"]["session_id"] for event in events}
+    session_count = len(session_ids)
     print(f"Loaded {len(events)} events from {len(args.logs)} log file(s).")
     print(f"Approvals file: {approvals_path if approvals is not None else 'none (all touches stay unverified)'}")
     print_report(
         findings,
         input_hashes=input_hashes,
         ledger=ledger,
+        eval_summary=eval_summary,
         event_count=len(events),
         session_count=session_count,
         approvals_used=approvals is not None,
@@ -278,9 +313,11 @@ def _run_serve(args: argparse.Namespace) -> int:
         log_paths=[str(p) for p in args.logs],
         event_count=len(events),
         session_count=session_count,
+        session_id=next(iter(session_ids)) if session_count == 1 else None,
         approvals_used=approvals is not None,
         input_hashes=input_hashes,
         decisions_path=decisions_path,
+        eval_summary=eval_summary,
         port=args.port,
         open_browser=args.open,
     )
@@ -296,11 +333,12 @@ def _run_decide(args: argparse.Namespace) -> int:
                 raise InputError("Provide log files or point to an existing .decisions.json ledger with input_logs")
             log_paths = [Path(entry["path"]) for entry in existing["input_logs"]]
 
-        events, _rmap, approvals, _approvals_path, input_hashes, findings = _load_and_evaluate(
+        events, _rmap, approvals, _approvals_path, input_hashes, findings, eval_summary = _load_and_evaluate(
             log_paths,
             resource_map_path=args.resource_map,
             schema_path=args.schema,
             approvals_arg=args.approvals,
+            labels_arg=getattr(args, "labels", None),
         )
         ledger = build_ledger(findings, input_hashes=input_hashes, existing=existing)
 
@@ -319,7 +357,7 @@ def _run_decide(args: argparse.Namespace) -> int:
         else:
             pending = actionable_findings(findings)
             if not pending:
-                print("No unapproved PCI touches require a decision.")
+                print("No unapproved PCI touches or high-risk findings require a decision.")
                 save_ledger(ledger, decisions_path, overwrite=decisions_path.exists())
             else:
                 reviewer = (args.reviewer or "").strip() or input("Reviewer Name / ID: ").strip()
@@ -329,7 +367,7 @@ def _run_decide(args: argparse.Namespace) -> int:
                     key = finding_key(finding)
                     print(f"\n[{finding['risk_score']}/100] {key} | {finding['task_id']} -> {finding['path']} ({finding['approval_status']})")
                     print(f"  Reason: {finding['reason']}")
-                    choice = input("  Decision [cleared / investigate / incident / skip]: ").strip().lower()
+                    choice = input("  Decision [cleared / false_positive / investigate / incident / skip]: ").strip().lower()
                     if choice in ("", "skip"):
                         continue
                     note = input("  Note (optional): ").strip()
@@ -350,12 +388,76 @@ def _run_decide(args: argparse.Namespace) -> int:
         findings,
         input_hashes=input_hashes,
         ledger=ledger,
+        eval_summary=eval_summary,
         event_count=len(events),
         session_count=len({e["record"]["session_id"] for e in events}),
         approvals_used=approvals is not None,
         plain=args.plain,
     )
     print(f"Decision ledger saved to: {decisions_path}")
+    return 0
+
+
+def _run_eval(args: argparse.Namespace) -> int:
+    try:
+        approvals_path = args.approvals
+        if approvals_path is None and (ROOT / "config" / "approvals.json").exists():
+            approvals_path = ROOT / "config" / "approvals.json"
+
+        if args.logs:
+            events, _rmap, approvals, approvals_path, input_hashes, findings, result = _load_and_evaluate(
+                args.logs,
+                resource_map_path=args.resource_map,
+                schema_path=args.schema,
+                approvals_arg=approvals_path,
+                labels_arg=args.labels,
+            )
+            log_paths = [str(p) for p in args.logs]
+            event_count = len(events)
+            session_count = len({e["record"]["session_id"] for e in events})
+        else:
+            corpus_dir = args.corpus_dir or (ROOT.parent / "corpus")
+            result = evaluate_corpus(
+                corpus_dir=corpus_dir,
+                resource_map_path=args.resource_map,
+                approvals_path=approvals_path,
+                schema_path=args.schema,
+                labels_path=args.labels,
+            )
+            findings = result.pop("findings", [])
+            all_events = result.pop("all_events", [])
+            log_paths = [str(corpus_dir)]
+            event_count = len(all_events)
+            session_count = result.get("sessions_evaluated", 0)
+            input_hashes = None
+            approvals = approvals_path is not None
+    except (InputError, OSError, ValueError) as exc:
+        print(f"CompliGuard evaluation error: {ascii(str(exc))}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(format_eval_report(result))
+
+    if args.html is not None:
+        try:
+            html_path = _reports_dir() / args.html
+            write_html(
+                findings,
+                html_path,
+                log_paths=log_paths,
+                event_count=event_count,
+                session_count=session_count,
+                approvals_used=bool(approvals),
+                input_hashes=input_hashes,
+                eval_summary=result,
+                default_tab="metrics",
+            )
+        except (OSError, UnicodeError) as exc:
+            print(f"CompliGuard HTML error: {ascii(str(exc))}", file=sys.stderr)
+            return 2
+        print(f"Evaluation HTML saved to: {html_path}", file=sys.stderr if args.json else sys.stdout)
     return 0
 
 
@@ -368,6 +470,7 @@ def _run_demo(args: argparse.Namespace) -> int:
         resource_map=args.resource_map,
         schema=args.schema,
         approvals=args.approvals,
+        labels=args.labels or ROOT / "evaluation" / "archived-adop-4.labels.csv",
         csv=None,
         html=None,
         decisions=Path("shark-demo.decisions.json"),
@@ -411,11 +514,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if not raw_argv or raw_argv[0] in ("-h", "--help"):
         print(
-            "CompliGuard v0.8 — PCI-DSS AI Agent Governance & Attestation\n\n"
+            "CompliGuard V1.0 — PCI-DSS AI Agent Governance & Attestation\n\n"
             "Subcommands:\n"
             "  review <logs...>    Analyze ADOP JSONL logs, print executive summary, and export CSV/HTML/ledger\n"
             "  serve  <logs...>    Start interactive Officer Review Console with file-backed .decisions.json\n"
             "  decide <ledger>     Record officer sign-off decisions from CLI into .decisions.json\n"
+            "  eval   [logs...]    Compute TP, FP, FN, Precision, Recall, and FPR across corpus/live sessions\n"
             "  demo                Launch turnkey Shark-event walkthrough (pci-03 vs approved pci-01)\n\n"
             "Backward-compatible usage:\n"
             "  python -m compliguard.main <logs...> [--csv FILENAME] [--html FILENAME] [--decisions FILENAME]\n"
@@ -454,15 +558,29 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument("decisions", type=Path, metavar="FILENAME", help="Ledger filename in compliguard/reports/ (.json)")
         parser.add_argument("--logs", nargs="+", type=Path, default=None, help="ADOP JSONL logs (optional if ledger already exists)")
         _add_common_input_flags(parser)
-        parser.add_argument("--event", help="Event key <session_id>/<seq>")
-        parser.add_argument("--decision", choices=["cleared", "investigate", "incident"], help="Decision value")
+        parser.add_argument("--event", help="Event key <session_id>/<seq> or <session_id>/<seq>/<RULE>")
+        parser.add_argument("--decision", choices=["cleared", "false_positive", "investigate", "incident"], help="Decision value")
         parser.add_argument("--reviewer", help="Reviewer name or identity (required for recording)")
         parser.add_argument("--note", default="", help="Evidence note")
-        parser.add_argument("--csv", type=Path, default=None, metavar="FILENAME", help="Export signed decisions CSV in compliguard/reports/")
+        parser.add_argument("--csv", type=Path, default=None, metavar="FILENAME", help="Export reviewer-attributed decisions CSV in compliguard/reports/")
         args = parser.parse_args(raw_argv[1:])
         _validate_report_filename(parser, args.decisions, "decisions", ".json")
         _validate_report_filename(parser, args.csv, "--csv", ".csv")
         return _run_decide(args)
+
+    if cmd == "eval":
+        parser = argparse.ArgumentParser(
+            prog="compliguard eval",
+            description="Evaluate TP, FP, FN, Precision, Recall, and FPR against expected event labels.",
+        )
+        parser.add_argument("logs", nargs="*", type=Path, help="Optional JSONL logs (defaults to all corpus sessions)")
+        _add_common_input_flags(parser)
+        parser.add_argument("--corpus-dir", type=Path, default=None, help="Override corpus directory when no log files are passed")
+        parser.add_argument("--html", type=Path, default=None, metavar="FILENAME", help="Save an HTML evaluation + metrics console in compliguard/reports/")
+        parser.add_argument("--json", action="store_true", help="Print structured JSON evaluation metrics")
+        args = parser.parse_args(raw_argv[1:])
+        _validate_report_filename(parser, args.html, "--html", ".html")
+        return _run_eval(args)
 
     if cmd == "demo":
         parser = argparse.ArgumentParser(
