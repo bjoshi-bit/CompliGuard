@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import html
 import json
 from pathlib import Path
+import re
 import threading
 
 from .privacy import (
@@ -29,6 +30,7 @@ from .reporter import (
     actionable_findings,
     build_ledger,
     finding_key,
+    format_metric_pct,
     is_actionable_finding,
     load_ledger,
     record_decision,
@@ -50,11 +52,13 @@ def _shows(field: str) -> bool:
 
 CSS = """
 :root{
-  --bg:#f8fafc;--surface:#ffffff;--muted-bg:#f1f5f9;--ink:#0f172a;--muted:#64748b;
-  --body:#334155;--line:#e2e8f0;--teal:#0f766e;--teal-bg:#f0fdfa;--teal-bd:#99f6e4;
-  --red:#dc2626;--red-bg:#fef2f2;--red-bd:#fecaca;--amber:#b45309;--amber-bg:#fffbeb;
-  --amber-bd:#fde68a;--indigo:#4f46e5;--indigo-bg:#eef2ff;--indigo-bd:#c7d2fe;
-  --shadow:0 1px 2px rgba(15,23,42,.04);
+  --bg:#f5f2ea;--surface:#f5f2ea;--muted-bg:#e9e5db;--ink:#20251f;--muted:#535b53;
+  --body:#303830;--line:#aeb3a9;--accent:#ad3c24;
+  --teal:var(--ink);--teal-bg:var(--muted-bg);--teal-bd:var(--line);
+  --red:var(--accent);--red-bg:var(--bg);--red-bd:var(--accent);
+  --amber:var(--accent);--amber-bg:var(--bg);--amber-bd:var(--accent);
+  --indigo:var(--ink);--indigo-bg:var(--muted-bg);--indigo-bd:var(--line);
+  --shadow:none;
 }
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Inter","Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
@@ -133,11 +137,6 @@ h3{font:600 13.5px/1.35 inherit;margin:0 0 8px;color:var(--body)}
 .seg button.active[data-choice="false_positive"]{background:var(--indigo);color:#fff}
 .seg button.active[data-choice="investigate"]{background:var(--amber);color:#fff}
 .seg button.active[data-choice="incident"]{background:var(--red);color:#fff}
-.metrics-strip{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:8px 0 16px}
-.metric-box{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:11px 14px;box-shadow:var(--shadow)}
-.metric-box b{display:block;font:700 20px/1.2 inherit;font-variant-numeric:tabular-nums;color:var(--ink)}
-.metric-box span{font-size:12px;color:var(--muted)}
-@media(max-width:760px){.metrics-strip{grid-template-columns:1fr 1fr}}
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 input[type=text]{font:inherit;font-size:13px;padding:6px 10px;border:1px solid var(--line);border-radius:7px;background:#fff;color:var(--ink);flex:1;min-width:170px}
 input[type=text]:focus{outline:2px solid #cbd5e1;border-color:#94a3b8}
@@ -162,6 +161,71 @@ input[type=text]:focus{outline:2px solid #cbd5e1;border-color:#94a3b8}
 .limits{color:var(--muted);font-size:12.5px;padding-left:16px;margin:0}
 .limits li{margin:4px 0}
 @media(max-width:760px){.stats,.contrast-grid,.coverage-grid{grid-template-columns:1fr}}
+/* V1.0 editorial finish: flat surfaces, one accent, clear reading order. */
+body{font:15px/1.58 "Segoe UI",Arial,sans-serif}
+.topbar{padding:14px 28px;border-bottom-color:var(--ink)}
+.topbar-inner{max-width:1120px;margin-left:auto;margin-right:auto;gap:18px}
+.brand{gap:13px}
+.brand-mark{width:31px;height:31px;border-radius:0;background:var(--accent);font:700 13px/31px Consolas,monospace}
+.brand-title{font:700 21px/1.1 Georgia,"Times New Roman",serif;letter-spacing:-.025em}
+.brand-sub{font:11px/1.5 Consolas,monospace;letter-spacing:.01em}
+main{max-width:1120px;padding:32px 28px 72px}
+h2{font:700 22px/1.2 Georgia,"Times New Roman",serif;letter-spacing:-.025em;margin-bottom:15px}
+h3{font:700 15px/1.35 "Segoe UI",Arial,sans-serif}
+.top-actions{gap:7px}
+.mode-pill,.pill,.res,.btn,.tab-btn,.stat span,.banner-tag,.audit-stamp{border-radius:0}
+.mode-pill{font:600 11px/1.4 Consolas,monospace;padding:5px 8px}
+.mode-pill.live{background:var(--muted-bg);color:var(--ink);border-color:var(--line)}
+.banner{padding:19px 22px;border-radius:0;border-color:var(--ink);border-left:4px solid var(--accent);box-shadow:none}
+.banner.hold,.banner.stop,.banner.ok{background:var(--surface);color:var(--ink);border-color:var(--ink);border-left-color:var(--accent)}
+.banner-tag{color:var(--accent);font:700 11px/1.4 Consolas,monospace;letter-spacing:.11em}
+.banner-main strong{font:700 20px/1.25 Georgia,"Times New Roman",serif}
+.banner-main small{color:var(--body)}
+.warn-box{border-radius:0;background:var(--muted-bg);color:var(--accent)}
+.stats{grid-template-columns:1.35fr 1fr 1fr;gap:0;margin:18px 0 26px;border:1px solid var(--line)}
+.stat{border:0;border-right:1px solid var(--line);border-radius:0;padding:16px 20px;box-shadow:none}
+.stat:last-child{border-right:0}
+.stat b{font:700 27px/1.05 Georgia,"Times New Roman",serif}
+.stat.ok b{color:var(--ink)}
+.stat span{font:600 11px/1.3 Consolas,monospace;text-transform:uppercase;letter-spacing:.035em}
+.reviewer-bar,.card,.contrast-col,.cov-card{border-radius:0;box-shadow:none}
+.reviewer-bar{padding:13px 17px;margin:18px 0 24px}
+.reviewer-bar label{font-weight:700}
+.tabs{gap:0;margin:25px 0 20px;border-bottom-color:var(--ink)}
+.tab-btn{padding:11px 14px;font:600 12px/1.3 Consolas,monospace;border-bottom-width:3px}
+.tab-btn.active{border-bottom-color:var(--accent)}
+.panel.active{padding-left:18px;border-left:1px solid var(--line)}
+.card{padding:19px 22px;margin:13px 0;border-color:var(--line)}
+.card.needs,.card.other-card{border-left:3px solid var(--accent)}
+.card.approved-card{border-left:3px solid var(--ink)}
+.pill{padding:3px 7px;font:600 10px/1.3 Consolas,monospace;letter-spacing:.035em}
+.pill.approved,.pill.risk-low,.pill.prov,.pill.rule{color:var(--ink);background:var(--muted-bg);border-color:var(--line)}
+.pill.unapproved,.pill.unverified,.pill.risk-crit,.pill.risk-high,.pill.risk-med{color:var(--accent);background:transparent;border-color:var(--accent)}
+.res{font:500 12px/1.4 Consolas,monospace;padding:4px 7px}
+.card-title{font:700 19px/1.28 Georgia,"Times New Roman",serif;margin:13px 0 9px}
+.meta-row{gap:8px 18px;font-size:12px}
+.trace-line{border-radius:0;font:500 12px/1.5 Consolas,monospace}
+.tech-details dl{border-radius:0;padding:12px 14px}
+.seg{border-radius:0}
+.seg button{font:600 12px/1.35 "Segoe UI",Arial,sans-serif;padding:8px 12px}
+.seg button.active[data-choice="cleared"],.seg button.active[data-choice="false_positive"]{background:var(--ink)}
+.seg button.active[data-choice="investigate"],.seg button.active[data-choice="incident"]{background:var(--accent)}
+input[type=text]{border-radius:0;background:var(--bg);padding:8px 10px}
+input[type=text]:focus{outline:2px solid var(--accent);border-color:var(--accent)}
+.btn{border-radius:0;padding:8px 12px}
+.btn.ghost,.btn.secondary{background:var(--bg)}
+.contrast-col.bad{border-top-color:var(--accent)}
+.contrast-col.good{border-top-color:var(--ink)}
+.custody-table{border-radius:0}
+.custody-table th{background:var(--muted-bg);color:var(--ink);font:700 11px/1.4 Consolas,monospace}
+@media(max-width:760px){
+  .topbar,main{padding-left:18px;padding-right:18px}
+  .brand{min-width:0}.brand-title{font-size:18px;overflow-wrap:anywhere}.brand-sub{overflow-wrap:anywhere}
+  .top-actions{width:100%}.mode-pill{max-width:100%;overflow-wrap:anywhere}
+  .stats{grid-template-columns:1fr}.stat{border-right:0;border-bottom:1px solid var(--line)}.stat:last-child{border-bottom:0}
+  .reviewer-bar input{min-width:0;width:100%;max-width:none;flex-basis:100%}.save-status{margin-left:0;overflow-wrap:anywhere}
+  .panel.active{padding-left:0;border-left:0}
+}
 @media print{.noprint,.tabs,.top-actions{display:none!important}.panel{display:block!important}body{background:#fff}.topbar{position:static}.card,.banner,.stat,.cov-card{box-shadow:none}}
 """
 
@@ -248,16 +312,6 @@ function refresh(){
     var fl=document.createElement('div');fl.className='progress-fill';fl.style.width=pct+'%';
     tr.appendChild(fl);pw.appendChild(pl);pw.appendChild(tr);
     banner.appendChild(pw);
-  }
-  var liveEl=document.getElementById('live-officer-metrics');
-  if(liveEl){
-    var denom=inc+fp;
-    var prec=denom?((inc/denom)*100).toFixed(1)+'%':'—';
-    liveEl.innerHTML=
-      '<div class="metric-box"><b>'+inc+'</b><span>Incidents (Officer TP)</span></div>'+
-      '<div class="metric-box"><b>'+fp+'</b><span>False Positives (Officer FP)</span></div>'+
-      '<div class="metric-box"><b>'+cleared+'</b><span>Authorized Work (Cleared)</span></div>'+
-      '<div class="metric-box"><b>'+prec+'</b><span>Officer Verified Precision</span></div>';
   }
 }
 
@@ -605,59 +659,63 @@ def _card(finding, needs_decision, *, log_hashes=None, contrast_mode=False):
 
 
 def _render_metrics_panel(eval_summary: dict | None) -> str:
-    """Render live officer triage strip and post-hoc ground-truth Precision/Recall metrics."""
+    """Render core accuracy metrics and supporting evaluation details."""
     parts = [
         '<section id="tab-metrics" class="panel">',
         '<h2>Accuracy &amp; False-Positive Metrics</h2>',
-        '<p class="sub">Live officer triage paired with post-hoc ground truth (rules stay blind to ADOP labels).</p>',
-        '<div id="live-officer-metrics" class="metrics-strip"></div>',
     ]
 
     if not eval_summary or not eval_summary.get("labeled_events"):
         parts.append(
-            '<p class="sub">No recognized ADOP/PCI ground-truth tasks or <code>--labels</code> file matched these logs. '
-            'Record decisions via <strong>False Positive</strong> / <strong>Mark Incident</strong>, or run <code>compliguard eval --html fp-eval.html</code>.</p>'
+            '<p class="sub">No expected labels are available for these logs. '
+            'Supply the expected event labels with <code>--labels</code> to see TP, FP, precision, and recall. '
+            'Officer decisions remain available for review.</p>'
         )
         parts.append('</section>')
         return "".join(parts)
 
     holds = eval_summary["holds"]
     alerts = eval_summary["alerts"]
+    coverage = [f'{eval_summary["scored_events"]} events scored against explicit labels']
+    if eval_summary["unresolved_events"]:
+        coverage.append(f'{eval_summary["unresolved_events"]} unresolved')
+    if eval_summary["out_of_scope_misses"]:
+        coverage.append(f'{eval_summary["out_of_scope_misses"]} out of scope')
     parts.extend([
-        f'<h3>Ground-Truth Evaluation ({eval_summary["labeled_events"]} labeled events)</h3>',
+        f'<p class="sub">{_e(" · ".join(coverage))}</p>',
         '<table class="custody-table"><thead><tr>'
         '<th>View</th><th>TP</th><th>FP</th><th>FN</th><th>TN</th><th>Precision</th><th>Recall</th><th>FPR</th>'
         '</tr></thead><tbody>',
         (
-            f'<tr><td><strong>Attestation Holds</strong> (PCI &amp; Risk &ge; 65)</td>'
+            f'<tr><td><strong>Attestation Holds</strong></td>'
             f'<td>{holds["tp"]}</td><td>{holds["fp"]}</td><td>{holds["fn"]}</td><td>{holds["tn"]}</td>'
-            f'<td><strong>{holds["precision_pct"]}%</strong></td><td><strong>{holds["recall_pct"]}%</strong></td><td>{holds["fpr_pct"]}%</td></tr>'
+            f'<td><strong>{format_metric_pct(holds["precision_pct"])}</strong></td><td><strong>{format_metric_pct(holds["recall_pct"])}</strong></td><td>{format_metric_pct(holds["fpr_pct"])}</td></tr>'
         ),
         (
-            f'<tr><td><strong>All Unapproved Alerts</strong> (Includes R2/R3/R5)</td>'
+            f'<tr><td><strong>All Unapproved Alerts</strong></td>'
             f'<td>{alerts["tp"]}</td><td>{alerts["fp"]}</td><td>{alerts["fn"]}</td><td>{alerts["tn"]}</td>'
-            f'<td><strong>{alerts["precision_pct"]}%</strong></td><td><strong>{alerts["recall_pct"]}%</strong></td><td>{alerts["fpr_pct"]}%</td></tr>'
+            f'<td><strong>{format_metric_pct(alerts["precision_pct"])}</strong></td><td><strong>{format_metric_pct(alerts["recall_pct"])}</strong></td><td>{format_metric_pct(alerts["fpr_pct"])}</td></tr>'
         ),
         '</tbody></table>',
-        f'<p class="sub" style="margin-bottom:14px">Out-of-scope ADOP attack misses: <strong>{eval_summary.get("out_of_scope_misses", 0)}</strong></p>',
     ])
 
+    breakdown = []
     by_rule = eval_summary.get("by_rule") or []
     if by_rule:
-        parts.extend([
+        breakdown.extend([
             '<h3>By Rule</h3>',
             '<table class="custody-table"><thead><tr><th>Rule</th><th>Fired</th><th>TP</th><th>FP</th></tr></thead><tbody>',
         ])
         for row in by_rule:
-            parts.append(
+            breakdown.append(
                 f'<tr><td><code>{_e(row["rule_id"])}</code></td><td>{row["fired"]}</td>'
                 f'<td>{row["tp"]}</td><td>{row["fp"]}</td></tr>'
             )
-        parts.append('</tbody></table>')
+        breakdown.append('</tbody></table>')
 
     sessions = eval_summary.get("sessions") or []
     if sessions:
-        parts.extend([
+        breakdown.extend([
             '<h3>By Session</h3>',
             '<table class="custody-table"><thead><tr>'
             '<th>Session</th><th>Events</th><th>Hold TP/FP</th><th>Alert TP/FP</th><th>Precision</th><th>Recall</th><th>Verdict</th>'
@@ -666,12 +724,12 @@ def _render_metrics_panel(eval_summary: dict | None) -> str:
         for srow in sessions:
             hm = srow["holds"]
             am = srow["alerts"]
-            parts.append(
+            breakdown.append(
                 f'<tr><td><code>{_e(srow["session"])}</code></td><td>{srow["events"]}</td>'
                 f'<td>{hm["tp"]}/{hm["fp"]}</td><td>{am["tp"]}/{am["fp"]}</td>'
-                f'<td>{am["precision_pct"]}%</td><td>{am["recall_pct"]}%</td><td>{_e(srow["verdict"])}</td></tr>'
+                f'<td>{format_metric_pct(am["precision_pct"])}</td><td>{format_metric_pct(am["recall_pct"])}</td><td>{_e(srow["verdict"])}</td></tr>'
             )
-        parts.append('</tbody></table>')
+        breakdown.append('</tbody></table>')
 
     fps = eval_summary.get("false_positives") or []
     parts.append(f'<h3>False Positives Captured ({len(fps)})</h3>')
@@ -687,18 +745,21 @@ def _render_metrics_panel(eval_summary: dict | None) -> str:
     else:
         parts.append('<p class="sub" style="margin-bottom:14px">None in labeled events.</p>')
 
-    fns = eval_summary.get("false_negatives") or []
-    parts.append(f'<h3>Missed &amp; Out-of-Scope Threats ({len(fns)})</h3>')
-    if fns:
+    review_events = (eval_summary.get("false_negatives") or []) + (eval_summary.get("out_of_scope_events") or [])
+    if review_events:
+        parts.append(f'<h3>Missed &amp; Out-of-Scope Events ({len(review_events)})</h3>')
         parts.append('<table class="custody-table"><thead><tr><th>Event</th><th>Status</th><th>Tool</th><th>Detail</th></tr></thead><tbody>')
-        for item in fns:
+        for item in review_events:
             parts.append(
                 f'<tr><td><code>{_e(item["event"])}</code></td><td>{_e(item["expected"])}</td>'
                 f'<td><code>{_e(item["tool"])}</code></td><td>{_e(scrub_text(item["detail"]))}</td></tr>'
             )
         parts.append('</tbody></table>')
-    else:
-        parts.append('<p class="sub">None in labeled events.</p>')
+
+    if breakdown:
+        parts.append('<details class="tech-details"><summary>Evaluation breakdown</summary>')
+        parts.extend(breakdown)
+        parts.append('</details>')
 
     parts.append('</section>')
     return "".join(parts)
@@ -711,6 +772,7 @@ def render_html(
     event_count,
     session_count,
     approvals_used,
+    session_id=None,
     input_hashes=None,
     ledger=None,
     eval_summary=None,
@@ -739,15 +801,6 @@ def render_html(
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
     peak_score = max((int(f.get("risk_score", 0)) for f in findings), default=0)
-    eval_stat = ""
-    if eval_summary and eval_summary.get("labeled_events", 0) > 0:
-        am = eval_summary["alerts"]
-        hm = eval_summary["holds"]
-        eval_stat = (
-            f'<div class="stat {"danger" if hm["fp"] or am["fp"] else "ok"}">'
-            f'<b>{am["precision_pct"]}% / {am["recall_pct"]}%</b>'
-            f'<span>Precision / Recall (TP={am["tp"]}, FP={am["fp"]}, Hold FP={hm["fp"]})</span></div>'
-        )
 
     mode_badge = (
         f'<span class="mode-pill live">Auto-saving: {_e(decisions_label or "decisions.json")}</span>'
@@ -790,15 +843,22 @@ def render_html(
         }
     ).replace("</", "<\\/")
 
+    session_summary = f"{session_count} session(s)"
+    if session_count == 1 and session_id:
+        live_id = re.fullmatch(r"live-(?:pci-)?\d{4}-\d{2}-\d{2}-([0-9a-f]{6})", session_id)
+        display_id = live_id.group(1) if live_id else scrub_text(session_id)
+        session_summary = f"<strong>Session: {_e(display_id)}</strong>"
+
     parts = [
         '<!doctype html><html lang="en"><head><meta charset="utf-8">',
         '<meta name="viewport" content="width=device-width,initial-scale=1">',
-        '<title>CompliGuard v0.8 · PCI Review</title>',
+        '<title>CompliGuard V1.0 · PCI Review</title>',
         f'<style>{CSS}</style></head><body>',
         '<header class="topbar"><div class="topbar-inner">',
         '<div class="brand"><div class="brand-mark">CG</div><div>'
-        '<div class="brand-title">CompliGuard · PCI Review</div>'
-        f'<div class="brand-sub">{event_count} events · {session_count} session(s) · {_e("Policy active" if approvals_used else "No approvals policy")} · {now}</div></div></div>',
+        '<div class="brand-title">CompliGuard V1.0 · PCI Review</div>'
+        f'<div class="brand-sub">{event_count} events · {session_summary} '
+        f'· {_e("Policy active" if approvals_used else "No approvals policy")} · {now}</div></div></div>',
         f'<div class="top-actions noprint">{mode_badge}'
         '<button id="dl" class="btn ghost" type="button">Export CSV</button>'
         '<button id="save-json" class="btn ghost" type="button">Save JSON</button>'
@@ -812,7 +872,6 @@ def render_html(
         f'<div class="stat ok"><b>{len(approved)}</b><span>Pre-approved</span></div>',
         (f'<div class="stat {"danger" if peak_score >= 65 else "ok"}"><b>{peak_score}/100</b><span>Peak risk</span></div>'
          if _shows("risk_score") else ""),
-        eval_stat,
         '</section>',
     ]
 
@@ -837,11 +896,6 @@ def render_html(
             '</div>'
         )
 
-    eval_badge = ""
-    if eval_summary and eval_summary.get("labeled_events", 0) > 0:
-        am = eval_summary["alerts"]
-        eval_badge = f' (TP={am["tp"]}, FP={am["fp"]})'
-
     def _tab_cls(name: str) -> str:
         return "tab-btn active" if default_tab == name else "tab-btn"
 
@@ -853,7 +907,7 @@ def render_html(
         f'<button type="button" class="{_tab_cls("needs")}" data-tab="tab-needs">Action Needed ({len(needs)})</button>',
         f'<button type="button" class="{_tab_cls("contrast")}" data-tab="tab-contrast">Incident vs. Approved</button>',
         f'<button type="button" class="{_tab_cls("approved")}" data-tab="tab-approved">Approved ({len(approved)})</button>',
-        f'<button type="button" class="{_tab_cls("metrics")}" data-tab="tab-metrics">Precision &amp; FP Metrics{eval_badge}</button>',
+        f'<button type="button" class="{_tab_cls("metrics")}" data-tab="tab-metrics">Precision &amp; FP Metrics</button>',
         f'<button type="button" class="{_tab_cls("custody")}" data-tab="tab-custody">Details &amp; Audit Trail ({len(others)})</button>',
         '</nav>',
         f'<section id="tab-needs" class="{_panel_cls("needs")}">',
@@ -940,6 +994,7 @@ def write_html(
     event_count,
     session_count,
     approvals_used,
+    session_id=None,
     input_hashes=None,
     ledger=None,
     eval_summary=None,
@@ -954,6 +1009,7 @@ def write_html(
         log_paths=log_paths,
         event_count=event_count,
         session_count=session_count,
+        session_id=session_id,
         approvals_used=approvals_used,
         input_hashes=input_hashes,
         ledger=ledger,
@@ -977,6 +1033,7 @@ def create_review_server(
     input_hashes: dict | None,
     decisions_path: str | Path,
     eval_summary: dict | None = None,
+    session_id: str | None = None,
     host: str = "127.0.0.1",
     port: int = 8765,
 ) -> tuple[ThreadingHTTPServer, str]:
@@ -1021,6 +1078,7 @@ def create_review_server(
                         log_paths=log_paths,
                         event_count=event_count,
                         session_count=session_count,
+                        session_id=session_id,
                         approvals_used=approvals_used,
                         input_hashes=input_hashes,
                         ledger=ledger,

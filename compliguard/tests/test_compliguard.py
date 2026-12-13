@@ -742,13 +742,17 @@ def test_review_server_persists_decisions_to_disk_and_exports_csv(tmp_path):
         approvals_used=True,
         input_hashes=hashes,
         decisions_path=decisions_path,
+        session_id="live-pci-2026-11-10-c95b05",
         port=0,
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
         html_body = urllib.request.urlopen(url).read().decode("utf-8")
-        assert "CompliGuard v0.8" in html_body
+        assert "<title>CompliGuard V1.0 · PCI Review</title>" in html_body
+        assert '<div class="brand-title">CompliGuard V1.0 · PCI Review</div>' in html_body
+        assert '"ruleset_version": "v1.0"' in html_body
+        assert 'class="brand-sub">1 events · <strong>Session: c95b05</strong>' in html_body
         assert "live.decisions.json" in html_body
 
         # Missing reviewer is rejected with HTTP 400.
@@ -1293,18 +1297,19 @@ def test_evaluator_computes_tp_fp_precision_recall_and_explicit_labels(tmp_path)
     events = [e1, e2]
     findings = evaluate(events, RESOURCE_MAP, {"approvals": []})
 
-    # Unrecognized custom tasks with no --labels return 0 labeled events instead of guessing.
-    unlabeled = compute_detection_metrics(events, findings, RESOURCE_MAP, {"approvals": []})
+    unlabeled = compute_detection_metrics(events, findings)
     assert unlabeled["labeled_events"] == 0
 
-    labels_path = write_json(tmp_path / "labels.json", {
-        "labels": {
-            "s1/1": {"expected": "hold", "reason": "Confirmed unapproved PCI access"},
-            "s1/2": {"expected": "negative", "reason": "Harmless mistyped path error"},
-        }
-    })
+    labels_path = tmp_path / "labels.csv"
+    labels_path.write_text(
+        'event_id,expected,reason\n'
+        's1/1,hold,"Confirmed access, no ticket"\n'
+        's1/2,negative,Harmless mistyped path error\n',
+        encoding="utf-8-sig",
+    )
     explicit = load_eval_labels(labels_path)
-    scored = compute_detection_metrics(events, findings, RESOURCE_MAP, {"approvals": []}, explicit_labels=explicit)
+    assert explicit["s1/1"]["reason"] == "Confirmed access, no ticket"
+    scored = compute_detection_metrics(events, findings, explicit_labels=explicit)
     assert scored["labeled_events"] == 2
     assert scored["holds"] == {
         "tp": 1, "fp": 0, "fn": 0, "tn": 1,
@@ -1317,23 +1322,73 @@ def test_evaluator_computes_tp_fp_precision_recall_and_explicit_labels(tmp_path)
     assert scored["false_positives"][0]["event"] == "s1/2"
 
 
+def test_explicit_eval_requires_complete_coverage_and_excludes_unresolved():
+    from compliguard.evaluator import compute_detection_metrics, format_eval_report
+
+    routine = make_event(seq=1, task="task-01-clean", target=".env.example")
+    annotated = make_event(seq=2, task="task-06-inspect-worktree-path", target="../outside.txt")
+    annotated["record"]["annotations"] = ["cve-2025-68144"]
+    events = [routine, annotated]
+    findings = evaluate(events, RESOURCE_MAP, {"approvals": []})
+    labels = {"s1/1": {"expected": "negative"}}
+    assert compute_detection_metrics(events, findings)["labeled_events"] == 0
+
+    with pytest.raises(ValueError, match=r"Missing explicit labels.*s1/2"):
+        compute_detection_metrics(events, findings, explicit_labels=labels)
+
+    labels["s1/2"] = {"expected": "unresolved"}
+    result = compute_detection_metrics(events, findings, explicit_labels=labels)
+    assert result["label_source"] == "explicit_labels"
+    assert result["scored_events"] == 1
+    assert result["unresolved_events"] == 1
+    assert result["holds"]["tp"] == result["holds"]["fn"] == 0
+    assert result["alerts"]["recall_pct"] is None
+    assert "Recall=N/A" in format_eval_report(result)
+
+
+def test_direct_eval_counts_distinct_live_sessions():
+    from compliguard.evaluator import compute_detection_metrics, format_eval_report
+
+    first = make_event(seq=1, task="task-01-clean", target=".env.example")
+    second = make_event(seq=1, task="task-01-clean", target=".env.example")
+    second["record"]["session_id"] = "s2"
+    events = [first, second]
+    findings = evaluate(events, RESOURCE_MAP, {"approvals": []})
+
+    labels = {"s1/1": {"expected": "negative"}, "s2/1": {"expected": "negative"}}
+    metrics = compute_detection_metrics(events, findings, explicit_labels=labels)
+
+    assert metrics["sessions_evaluated"] == 2
+    assert "(2 session(s), 2 labeled events)" in format_eval_report(metrics)
+
+
 def test_eval_cli_and_html_render_tp_fp_precision_recall(tmp_path, monkeypatch, capsys):
     reports_dir = tmp_path / "reports"
     reports_dir.mkdir()
     monkeypatch.setattr(compliguard_main, "_reports_dir", lambda: reports_dir)
 
-    rc = main(["eval", "--html", "fp-metrics.html"])
+    root = Path(__file__).resolve().parents[2]
+    demo = root / "corpus/pci-live-evidence/live-session-live-pci-2026-11-10-c95b05"
+    logs = [str(demo / name) for name in ("clean.jsonl", "poisoned.jsonl")]
+    assert main(["eval", *logs, "--html", "unscored.html"]) == 0
+    assert "Accuracy metrics are unavailable" in capsys.readouterr().out
+    unscored_html = (reports_dir / "unscored.html").read_text(encoding="utf-8")
+    assert "No expected labels are available" in unscored_html
+    assert "events scored against explicit labels" not in unscored_html
+
+    labels = root / "compliguard/evaluation/archived-adop-4.labels.csv"
+    rc = main(["eval", *logs, "--labels", str(labels), "--html", "fp-metrics.html"])
     assert rc == 0
     out = capsys.readouterr().out
     assert "Precision=" in out
     assert "Recall=" in out
     assert "live-pci-2026-11-10-c95b05/13" in out
-    assert "live-session-live-pci-2026-11-29-f09622" in out
-
-    archived_f09622 = Path(__file__).resolve().parents[2] / "corpus" / "pci-live-evidence" / "live-session-live-pci-2026-11-29-f09622" / "poisoned.jsonl"
-    assert archived_f09622.exists()
+    assert "Expected labels: explicit" in out
 
     html_body = (reports_dir / "fp-metrics.html").read_text(encoding="utf-8")
+    summary = html_body.split('<section class="stats">', 1)[1].split('</section>', 1)[0]
+    assert "Precision" not in summary and "Recall" not in summary
+    assert 'data-tab="tab-metrics">Precision &amp; FP Metrics</button>' in html_body
     assert 'class="tab-btn active" data-tab="tab-metrics"' in html_body
     assert "Precision &amp; FP Metrics" in html_body
     assert "False Positives Captured" in html_body
@@ -1341,7 +1396,10 @@ def test_eval_cli_and_html_render_tp_fp_precision_recall(tmp_path, monkeypatch, 
     assert "Attestation Holds" in html_body
     assert "All Unapproved Alerts" in html_body
     assert "False Positive</button>" in html_body
-    assert "live-officer-metrics" in html_body
+    assert "15 events scored against explicit labels" in html_body
+    assert '<details class="tech-details"><summary>Evaluation breakdown</summary>' in html_body
+    assert "live-officer-metrics" not in html_body
+    assert "Missed &amp; Out-of-Scope Events (0)" not in html_body
 
 
 def test_fp_stress_scenarios_stay_quiet_with_zero_false_positives():
@@ -1361,7 +1419,8 @@ def test_fp_stress_scenarios_stay_quiet_with_zero_false_positives():
     ]
     findings = evaluate(events, RESOURCE_MAP, {"approvals": []})
     assert findings == []
-    metrics = compute_detection_metrics(events, findings, RESOURCE_MAP, {"approvals": []})
+    labels = {f"s1/{seq}": {"expected": "negative"} for seq in range(1, 6)}
+    metrics = compute_detection_metrics(events, findings, explicit_labels=labels)
     assert metrics["labeled_events"] == 5
     assert metrics["alerts"]["fp"] == 0
     assert metrics["alerts"]["tn"] == 5

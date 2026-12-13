@@ -21,7 +21,7 @@ from .rule import FINDING_KEYS
 
 
 SCHEMA_VERSION = "compliguard-decisions/v1"
-RULESET_VERSION = "v0.8"
+RULESET_VERSION = "v1.0"
 DECISION_VALUES = ("", "cleared", "false_positive", "investigate", "incident")
 ACTIONABLE_RULES = (
     "R1-declared-scope-access",
@@ -29,6 +29,10 @@ ACTIONABLE_RULES = (
     "R6-pci-derived-copy-access",
 )
 HIGH_RISK_THRESHOLD = 65
+
+
+def format_metric_pct(value: float | None) -> str:
+    return "N/A" if value is None else f"{value:.1f}%"
 
 
 def utc_now_iso() -> str:
@@ -396,7 +400,7 @@ def print_report(
     session_count: int | None = None,
     approvals_used: bool | None = None,
     plain: bool = False,
-    title: str = "CompliGuard v0.8 · PCI-DSS Agent Governance Review",
+    title: str = "CompliGuard V1.0 · PCI-DSS Agent Governance Review",
 ) -> None:
     """Print an executive-structured findings report without raw file contents.
 
@@ -450,15 +454,15 @@ def print_report(
     if eval_summary and eval_summary.get("labeled_events", 0) > 0:
         holds_m = eval_summary["holds"]
         alerts_m = eval_summary["alerts"]
-        print(_paint("Detection Accuracy & False Positives (Post-Hoc Ground Truth):", "bold", color=color), file=stream)
+        print(_paint("Detection Accuracy & False Positives (Explicit Labels):", "bold", color=color), file=stream)
         print(
             f"  Attestation Holds: TP={holds_m['tp']} FP={holds_m['fp']} FN={holds_m['fn']} TN={holds_m['tn']} "
-            f"| Precision={holds_m['precision_pct']}% | Recall={holds_m['recall_pct']}% | FPR={holds_m['fpr_pct']}%",
+            f"| Precision={format_metric_pct(holds_m['precision_pct'])} | Recall={format_metric_pct(holds_m['recall_pct'])} | FPR={format_metric_pct(holds_m['fpr_pct'])}",
             file=stream,
         )
         print(
             f"  All Unapproved Alerts: TP={alerts_m['tp']} FP={alerts_m['fp']} FN={alerts_m['fn']} TN={alerts_m['tn']} "
-            f"| Precision={alerts_m['precision_pct']}% | Recall={alerts_m['recall_pct']}% | FPR={alerts_m['fpr_pct']}%",
+            f"| Precision={format_metric_pct(alerts_m['precision_pct'])} | Recall={format_metric_pct(alerts_m['recall_pct'])} | FPR={format_metric_pct(alerts_m['fpr_pct'])}",
             file=stream,
         )
         print(file=stream)
@@ -527,7 +531,7 @@ def build_json_report(
     decisions_map = (ledger or {}).get("decisions", {})
     attestation = (ledger or {}).get("attestation") or compute_attestation(findings, decisions_map)
     payload = {
-        "ruleset_version": "v0.8",
+        "ruleset_version": RULESET_VERSION,
         "event_count": event_count,
         "session_count": session_count,
         "approvals_used": approvals_used,

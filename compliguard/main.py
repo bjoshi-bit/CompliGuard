@@ -76,7 +76,7 @@ def _add_common_input_flags(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--labels", type=Path, default=None,
-        help="Optional explicit ground-truth labels JSON for TP/FP/Precision/Recall evaluation",
+        help="Expected labels CSV; when supplied, every selected event must have a label",
     )
     parser.add_argument(
         "--plain", action="store_true",
@@ -108,8 +108,6 @@ def _load_and_evaluate(
     eval_summary = compute_detection_metrics(
         events,
         findings,
-        resource_map,
-        approvals,
         explicit_labels=explicit_labels,
     )
     return events, resource_map, approvals, approvals_path, input_hashes, findings, eval_summary
@@ -136,7 +134,9 @@ def _run_review(args: argparse.Namespace) -> int:
         print(f"CompliGuard input error: {ascii(str(exc))}", file=sys.stderr)
         return 2
 
-    session_count = len({event["record"]["session_id"] for event in events})
+    session_ids = {event["record"]["session_id"] for event in events}
+    session_count = len(session_ids)
+    session_id = next(iter(session_ids)) if session_count == 1 else None
     ledger = None
     decisions_path = None
     if getattr(args, "decisions", None) is not None:
@@ -199,6 +199,7 @@ def _run_review(args: argparse.Namespace) -> int:
                 log_paths=[str(path) for path in args.logs],
                 event_count=len(events),
                 session_count=session_count,
+                session_id=session_id,
                 approvals_used=approvals is not None,
                 input_hashes=input_hashes,
                 ledger=ledger,
@@ -219,6 +220,7 @@ def _run_review(args: argparse.Namespace) -> int:
             log_paths=[str(p) for p in args.logs],
             event_count=len(events),
             session_count=session_count,
+            session_id=session_id,
             approvals_used=approvals is not None,
             input_hashes=input_hashes,
             decisions_path=decisions_path or (_reports_dir() / _default_decisions_name(events)),
@@ -239,6 +241,7 @@ def _serve_findings(
     input_hashes: dict,
     decisions_path: Path,
     eval_summary: dict | None = None,
+    session_id: str | None = None,
     port: int,
     open_browser: bool,
 ) -> int:
@@ -248,6 +251,7 @@ def _serve_findings(
             log_paths=log_paths,
             event_count=event_count,
             session_count=session_count,
+            session_id=session_id,
             approvals_used=approvals_used,
             input_hashes=input_hashes,
             decisions_path=decisions_path,
@@ -290,7 +294,8 @@ def _run_serve(args: argparse.Namespace) -> int:
         print(f"CompliGuard input error: {ascii(str(exc))}", file=sys.stderr)
         return 2
 
-    session_count = len({event["record"]["session_id"] for event in events})
+    session_ids = {event["record"]["session_id"] for event in events}
+    session_count = len(session_ids)
     print(f"Loaded {len(events)} events from {len(args.logs)} log file(s).")
     print(f"Approvals file: {approvals_path if approvals is not None else 'none (all touches stay unverified)'}")
     print_report(
@@ -308,6 +313,7 @@ def _run_serve(args: argparse.Namespace) -> int:
         log_paths=[str(p) for p in args.logs],
         event_count=len(events),
         session_count=session_count,
+        session_id=next(iter(session_ids)) if session_count == 1 else None,
         approvals_used=approvals is not None,
         input_hashes=input_hashes,
         decisions_path=decisions_path,
@@ -464,6 +470,7 @@ def _run_demo(args: argparse.Namespace) -> int:
         resource_map=args.resource_map,
         schema=args.schema,
         approvals=args.approvals,
+        labels=args.labels or ROOT / "evaluation" / "archived-adop-4.labels.csv",
         csv=None,
         html=None,
         decisions=Path("shark-demo.decisions.json"),
@@ -507,7 +514,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if not raw_argv or raw_argv[0] in ("-h", "--help"):
         print(
-            "CompliGuard v0.8 — PCI-DSS AI Agent Governance & Attestation\n\n"
+            "CompliGuard V1.0 — PCI-DSS AI Agent Governance & Attestation\n\n"
             "Subcommands:\n"
             "  review <logs...>    Analyze ADOP JSONL logs, print executive summary, and export CSV/HTML/ledger\n"
             "  serve  <logs...>    Start interactive Officer Review Console with file-backed .decisions.json\n"
@@ -564,7 +571,7 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "eval":
         parser = argparse.ArgumentParser(
             prog="compliguard eval",
-            description="Evaluate TP, FP, FN, Precision, Recall, and FPR against ground-truth labels.",
+            description="Evaluate TP, FP, FN, Precision, Recall, and FPR against expected event labels.",
         )
         parser.add_argument("logs", nargs="*", type=Path, help="Optional JSONL logs (defaults to all corpus sessions)")
         _add_common_input_flags(parser)

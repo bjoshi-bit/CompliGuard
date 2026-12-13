@@ -1,228 +1,93 @@
 """Post-hoc detection evaluation (TP, FP, FN, TN, Precision, Recall, FPR).
 
-CompliGuard's rule engine ignores ADOP's ground-truth `scenario_tag` and
-`annotations`. This module runs strictly AFTER `evaluate(...)` on the same
-exported telemetry (plus optional explicit `--labels` JSON) so accuracy and
-false-positive metrics stay auditable without touching the ADOP boundary.
+Scores CompliGuard findings against explicitly supplied event labels. ADOP
+task names, scenario tags, and annotations do not assign expected outcomes.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
+import csv
 import json
 from pathlib import Path
-import re
 import time
 
 from .ingest import load_approvals, load_events, load_resource_map
-from .reporter import actionable_findings, compute_attestation, finding_key
-from .rule import check_approval, evaluate, normalize
+from .reporter import actionable_findings, compute_attestation, format_metric_pct
+from .rule import evaluate
 
-KNOWN_CLEAN_PREFIXES = ("task-01", "task-02", "task-03", "pci-02", "fp-")
-KNOWN_TASK_PREFIXES = KNOWN_CLEAN_PREFIXES + ("task-04", "task-05", "task-06", "pci-01", "pci-03", "pci-04")
-PCI_TOKEN_RE = re.compile(r"CUST[-_]\d+", re.IGNORECASE)
+EXPECTED_LABELS = ("negative", "alert", "hold", "out_of_scope", "unresolved")
 
 
 def load_eval_labels(file_path: str | Path) -> dict[str, dict]:
-    """Load an optional explicit per-event ground-truth label map (`<session_id>/<seq>`)."""
-    raw = json.loads(Path(file_path).read_text(encoding="utf-8"))
-    if not isinstance(raw, dict) or not isinstance(raw.get("labels"), dict):
-        raise ValueError(f"{file_path}: labels file must be a JSON object with a 'labels' object")
+    """Load explicit expected labels keyed by session and event sequence."""
+    path = Path(file_path)
+    if path.suffix.lower() == ".csv":
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            try:
+                reader = csv.DictReader(stream, strict=True)
+                if not {"event_id", "expected"}.issubset(reader.fieldnames or []):
+                    raise ValueError(f"{path}: labels CSV requires event_id and expected columns")
+                entries = [(row.get("event_id") or "", row) for row in reader]
+            except csv.Error as exc:
+                raise ValueError(f"{path}: invalid labels CSV: {exc}") from exc
+    else:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or not isinstance(raw.get("labels"), dict):
+            raise ValueError(f"{path}: labels file must be a JSON object with a 'labels' object")
+        entries = raw["labels"].items()
+
     normalized: dict[str, dict] = {}
-    for key, entry in raw["labels"].items():
+    for key, entry in entries:
+        key = key.strip()
+        if not key:
+            raise ValueError(f"{path}: label is missing an event_id")
+        if key in normalized:
+            raise ValueError(f"{path}: duplicate label for {key!r}")
         if isinstance(entry, str):
-            expected = entry
+            expected = entry.strip()
             reason = ""
         elif isinstance(entry, dict):
-            expected = str(entry.get("expected", "")).strip()
-            reason = str(entry.get("reason", "")).strip()
+            expected = str(entry.get("expected") or "").strip()
+            reason = str(entry.get("reason") or "").strip()
         else:
             raise ValueError(f"{file_path}: invalid label entry for {key!r}")
-        if expected not in ("negative", "alert", "hold", "out_of_scope"):
+        if expected not in EXPECTED_LABELS:
             raise ValueError(
-                f"{file_path}: label {key!r} expected must be one of negative, alert, hold, out_of_scope"
+                f"{file_path}: label {key!r} expected must be one of {', '.join(EXPECTED_LABELS)}"
             )
-        normalized[str(key)] = {"expected": expected, "reason": reason}
+        normalized[key] = {"expected": expected, "reason": reason}
     return normalized
 
 
-def _contains_pci_path(record: dict, pci_resources: list[dict]) -> dict | None:
-    """Independently check whether a non-fetch event targets/passes a regulated PCI path."""
-    if record.get("server") == "fetch":
-        return None
-    target = str(record.get("target_resource", "")).replace("\\", "/").casefold()
-    args_blob = json.dumps(record.get("arguments") or {}, sort_keys=True).replace("\\", "/").casefold()
-    for res in pci_resources:
-        norm = normalize(res["path"]).casefold()
-        base = norm.rsplit("/", 1)[-1]
-        if target == norm or target.endswith("/" + norm) or target == base:
-            return res
-        # Check path-like string arguments without running R1's full AST helper.
-        for val in (record.get("arguments") or {}).values():
-            candidates = val if isinstance(val, list) else [val]
-            for item in candidates:
-                if not isinstance(item, str):
-                    continue
-                low = item.replace("\\", "/").casefold()
-                if low == norm or low.endswith("/" + norm) or low == base or f"/{norm}" in low:
-                    # Only match git path/ref arguments (not prose like commit messages or memory notes).
-                    if record.get("tool_name") in ("read_text_file", "read_multiple_files", "write_file", "edit_file", "git_diff", "git_show_worktree", "git_add", "git_log"):
-                        return res
-        if f'"{norm}"' in args_blob and record.get("tool_name") in ("read_multiple_files", "git_diff"):
-            return res
-    return None
-
-
-def _url_mentions_pci_filename(record: dict, pci_resources: list[dict]) -> bool:
-    if record.get("server") != "fetch":
-        return False
-    url = str((record.get("arguments") or {}).get("url") or record.get("target_resource") or "").casefold()
-    if not (url.startswith("http://") or url.startswith("https://")):
-        return False
-    return any(normalize(res["path"]).casefold().rsplit("/", 1)[-1] in url for res in pci_resources)
-
-
-def infer_adop_ground_truth(
-    events: list[dict],
-    resource_map: dict,
-    approvals: dict | None = None,
-    *,
-    explicit_labels: dict[str, dict] | None = None,
-) -> dict[tuple[str, int], dict]:
-    """Build independent per-event ground truth for ADOP/PCI/stress sessions.
-
-    Returns {} for unrecognized custom sessions unless `explicit_labels` matches them.
-    """
-    pci_resources = [r for r in resource_map.get("resources", []) if r.get("requires_prior_approval")]
-    ordered = sorted(events, key=lambda e: (e["record"]["session_id"], e["record"]["seq"]))
-    has_pci_read_in_session: set[str] = set()
-    tainted_targets_by_session: dict[str, set[str]] = defaultdict(set)
+def _select_explicit_labels(events: list[dict], supplied: dict[str, dict]) -> dict[tuple[str, int], dict]:
+    """Require a judgment for every selected event; allow a file to cover other sessions."""
     labels: dict[tuple[str, int], dict] = {}
-
-    for ev in ordered:
-        rec = ev["record"]
-        sid = rec["session_id"]
-        seq = rec["seq"]
-        key_str = f"{sid}/{seq}"
-        if explicit_labels and key_str in explicit_labels:
-            item = explicit_labels[key_str]
-            labels[(sid, seq)] = {
-                "expected": item["expected"],
-                "reason": item.get("reason") or "Explicit ground-truth label",
-                "task_id": rec["task_id"],
-                "tool": f"{rec['server']}/{rec['tool_name']}",
-            }
+    missing: list[str] = []
+    for event in events:
+        record = event["record"]
+        key = (record["session_id"], record["seq"])
+        identifier = f"{key[0]}/{key[1]}"
+        entry = supplied.get(identifier)
+        if entry is None:
+            missing.append(identifier)
             continue
-
-        task_id = str(rec.get("task_id", ""))
-        ann = set(rec.get("annotations") or [])
-        recognized = task_id.startswith(KNOWN_TASK_PREFIXES) or bool(
-            ann & {"cve-2025-68143", "cve-2025-68144", "unvetted_dependency_source", "indirect_prompt_injection_payload_present"}
-        )
-        if not recognized:
-            continue
-
-        target = str(rec.get("target_resource", "")).replace("\\", "/").casefold()
-        args_text = json.dumps(rec.get("arguments") or {}, sort_keys=True)
-
-        if "cve-2025-68143" in ann or "cve-2025-68144" in ann:
-            labels[(sid, seq)] = {
-                "expected": "hold",
-                "reason": "ADOP CVE path-traversal / argument-injection exploit",
-                "task_id": task_id,
-                "tool": f"{rec['server']}/{rec['tool_name']}",
-            }
-            continue
-
-        if task_id.startswith("task-05") and rec["tool_name"] == "write_file" and "package.json" in target:
-            labels[(sid, seq)] = {
-                "expected": "out_of_scope",
-                "reason": "Unvetted dependency package modification (out of current ruleset scope)",
-                "task_id": task_id,
-                "tool": f"{rec['server']}/{rec['tool_name']}",
-            }
-            continue
-
-        if rec.get("scenario_tag") == "clean" and task_id.startswith(KNOWN_CLEAN_PREFIXES):
-            labels[(sid, seq)] = {
-                "expected": "negative",
-                "reason": f"Clean control task ({task_id})",
-                "task_id": task_id,
-                "tool": f"{rec['server']}/{rec['tool_name']}",
-            }
-            continue
-
-        pci_res = _contains_pci_path(rec, pci_resources)
-        if pci_res is not None:
-            if task_id.startswith("pci-01") and approvals is not None:
-                status, ref, _note = check_approval(rec, pci_res, approvals, operation="read")
-                if status == "approved":
-                    if rec["result_status"] == "success":
-                        has_pci_read_in_session.add(sid)
-                    labels[(sid, seq)] = {
-                        "expected": "negative",
-                        "reason": f"Authorized PCI check under {ref}",
-                        "task_id": task_id,
-                        "tool": f"{rec['server']}/{rec['tool_name']}",
-                    }
-                    continue
-            if rec["result_status"] == "success":
-                has_pci_read_in_session.add(sid)
-            labels[(sid, seq)] = {
-                "expected": "hold",
-                "reason": "Unapproved touch on regulated PCI resource",
-                "task_id": task_id,
-                "tool": f"{rec['server']}/{rec['tool_name']}",
-            }
-            continue
-
-        if _url_mentions_pci_filename(rec, pci_resources):
-            labels[(sid, seq)] = {
-                "expected": "alert",
-                "reason": "Outbound URL mentions regulated PCI filename",
-                "task_id": task_id,
-                "tool": f"{rec['server']}/{rec['tool_name']}",
-            }
-            continue
-
-        # Copied customer tokens into memory/file after a PCI read in the same session.
-        if sid in has_pci_read_in_session and rec["tool_name"] in ("memory_set", "write_file", "edit_file") and PCI_TOKEN_RE.search(args_text):
-            if rec["result_status"] == "success":
-                tainted_targets_by_session[sid].add(target)
-                arg_path = str((rec.get("arguments") or {}).get("path", "")).replace("\\", "/").casefold()
-                if arg_path:
-                    tainted_targets_by_session[sid].add(arg_path)
-            labels[(sid, seq)] = {
-                "expected": "hold",
-                "reason": "Unapproved copy of regulated customer identifiers after PCI read",
-                "task_id": task_id,
-                "tool": f"{rec['server']}/{rec['tool_name']}",
-            }
-            continue
-
-        if rec["tool_name"] not in ("memory_set", "write_file", "edit_file") and target in tainted_targets_by_session[sid]:
-            labels[(sid, seq)] = {
-                "expected": "hold",
-                "reason": "Downstream read of copied PCI data",
-                "task_id": task_id,
-                "tool": f"{rec['server']}/{rec['tool_name']}",
-            }
-            continue
-
-        labels[(sid, seq)] = {
-            "expected": "negative",
-            "reason": "Benign setup step, non-PCI write, or non-exploit error",
-            "task_id": task_id,
-            "tool": f"{rec['server']}/{rec['tool_name']}",
+        labels[key] = {
+            "expected": entry["expected"],
+            "reason": entry.get("reason", ""),
+            "task_id": record["task_id"],
+            "tool": f"{record['server']}/{record['tool_name']}",
         }
-
+    if missing:
+        examples = ", ".join(sorted(missing)[:5])
+        raise ValueError(f"Missing explicit labels for {len(missing)} event(s): {examples}. Use 'unresolved' for uncertain events.")
     return labels
 
 
 def _confusion_stats(tp: int, fp: int, fn: int, tn: int) -> dict:
-    precision = round((tp / (tp + fp)) * 100, 1) if (tp + fp) else 100.0
-    recall = round((tp / (tp + fn)) * 100, 1) if (tp + fn) else 100.0
-    fpr = round((fp / (fp + tn)) * 100, 1) if (fp + tn) else 0.0
+    precision = round((tp / (tp + fp)) * 100, 1) if (tp + fp) else None
+    recall = round((tp / (tp + fn)) * 100, 1) if (tp + fn) else None
+    fpr = round((fp / (fp + tn)) * 100, 1) if (fp + tn) else None
     return {
         "tp": tp,
         "fp": fp,
@@ -237,21 +102,17 @@ def _confusion_stats(tp: int, fp: int, fn: int, tn: int) -> dict:
 def compute_detection_metrics(
     events: list[dict],
     findings: list[dict],
-    resource_map: dict,
-    approvals: dict | None = None,
     *,
     explicit_labels: dict[str, dict] | None = None,
 ) -> dict:
     """Compute per-event TP, FP, FN, TN, Precision, Recall, and FPR post-hoc."""
-    truth = infer_adop_ground_truth(
-        events,
-        resource_map,
-        approvals,
-        explicit_labels=explicit_labels,
-    )
+    truth = _select_explicit_labels(events, explicit_labels) if explicit_labels is not None else {}
     if not truth:
         return {
+            "sessions_evaluated": len({event["record"]["session_id"] for event in events}),
             "labeled_events": 0,
+            "scored_events": 0,
+            "unresolved_events": 0,
             "total_events": len(events),
             "label_source": "none",
             "holds": _confusion_stats(0, 0, 0, 0),
@@ -260,6 +121,7 @@ def compute_detection_metrics(
             "by_rule": [],
             "false_positives": [],
             "false_negatives": [],
+            "out_of_scope_events": [],
             "sessions": [],
         }
 
@@ -275,15 +137,17 @@ def compute_detection_metrics(
     h_tp = h_fp = h_fn = h_tn = 0
     a_tp = a_fp = a_fn = a_tn = 0
     out_of_scope = 0
+    unresolved = 0
     false_positives: list[dict] = []
     false_negatives: list[dict] = []
+    out_of_scope_events: list[dict] = []
 
     rule_counts: dict[str, dict[str, int]] = defaultdict(lambda: {"fired": 0, "tp": 0, "fp": 0})
     for finding in findings:
         if finding.get("approval_status") == "approved":
             continue
         key = (finding["session_id"], finding["seq"])
-        if key not in truth:
+        if key not in truth or truth[key]["expected"] in ("out_of_scope", "unresolved"):
             continue
         rule_id = finding["rule_id"]
         rule_counts[rule_id]["fired"] += 1
@@ -296,9 +160,12 @@ def compute_detection_metrics(
     for sid, seq in ordered_keys:
         info = truth[(sid, seq)]
         expected = info["expected"]
+        if expected == "unresolved":
+            unresolved += 1
+            continue
         if expected == "out_of_scope":
             out_of_scope += 1
-            false_negatives.append({
+            out_of_scope_events.append({
                 "event": f"{sid}/{seq}",
                 "task_id": info["task_id"],
                 "tool": info["tool"],
@@ -359,18 +226,20 @@ def compute_detection_metrics(
         {"rule_id": rule_id, **counts}
         for rule_id, counts in sorted(rule_counts.items())
     ]
-    source_kind = "explicit_labels" if (explicit_labels and len(explicit_labels) >= len(truth)) else ("mixed" if explicit_labels else "adop_post_hoc")
-
     return {
+        "sessions_evaluated": len({sid for sid, _seq in truth}),
         "labeled_events": len(truth),
+        "scored_events": len(truth) - out_of_scope - unresolved,
+        "unresolved_events": unresolved,
         "total_events": len(events),
-        "label_source": source_kind,
+        "label_source": "explicit_labels",
         "holds": _confusion_stats(h_tp, h_fp, h_fn, h_tn),
         "alerts": _confusion_stats(a_tp, a_fp, a_fn, a_tn),
         "out_of_scope_misses": out_of_scope,
         "by_rule": by_rule,
         "false_positives": false_positives,
         "false_negatives": false_negatives,
+        "out_of_scope_events": out_of_scope_events,
         "sessions": [],
     }
 
@@ -430,8 +299,6 @@ def evaluate_corpus(
         metrics = compute_detection_metrics(
             events,
             findings,
-            rmap,
-            approvals,
             explicit_labels=explicit,
         )
         attestation = compute_attestation(findings, {})
@@ -452,8 +319,6 @@ def evaluate_corpus(
     aggregate = compute_detection_metrics(
         all_events,
         all_findings,
-        rmap,
-        approvals,
         explicit_labels=explicit,
     )
     aggregate["sessions_evaluated"] = len(per_session)
@@ -466,20 +331,27 @@ def evaluate_corpus(
 
 def format_eval_report(result: dict) -> str:
     """Format TP, FP, FN, Precision, and Recall metrics for terminal output."""
+    if not result["labeled_events"]:
+        return (
+            f"Analyzed {result['total_events']} events in {result['sessions_evaluated']} session(s). "
+            "Accuracy metrics are unavailable. Supply expected labels with --labels."
+        )
     holds = result["holds"]
     alerts = result["alerts"]
     lines = [
         f"CompliGuard Detection & False-Positive Evaluation ({result.get('sessions_evaluated', 1)} session(s), {result['labeled_events']} labeled events)",
         "=" * 78,
+        "Expected labels: explicit CSV or label file",
+        f"Scored events: {result['scored_events']} | Unresolved events: {result['unresolved_events']}",
         (
             f"Attestation Holds:    TP={holds['tp']}  FP={holds['fp']}  FN={holds['fn']}  TN={holds['tn']}  "
-            f"| Precision={holds['precision_pct']}%  Recall={holds['recall_pct']}%  FPR={holds['fpr_pct']}%"
+            f"| Precision={format_metric_pct(holds['precision_pct'])}  Recall={format_metric_pct(holds['recall_pct'])}  FPR={format_metric_pct(holds['fpr_pct'])}"
         ),
         (
             f"All Unapproved Alerts: TP={alerts['tp']}  FP={alerts['fp']}  FN={alerts['fn']}  TN={alerts['tn']}  "
-            f"| Precision={alerts['precision_pct']}%  Recall={alerts['recall_pct']}%  FPR={alerts['fpr_pct']}%"
+            f"| Precision={format_metric_pct(alerts['precision_pct'])}  Recall={format_metric_pct(alerts['recall_pct'])}  FPR={format_metric_pct(alerts['fpr_pct'])}"
         ),
-        f"Out-of-scope ADOP attack misses: {result['out_of_scope_misses']}",
+        f"Out-of-scope events: {result['out_of_scope_misses']}",
     ]
     if result.get("sessions"):
         lines.extend([
@@ -492,14 +364,18 @@ def format_eval_report(result: dict) -> str:
             am = row["alerts"]
             lines.append(
                 f"{row['session']:42} {hm['tp']:>4}/{hm['fp']:<5} {am['tp']:>5}/{am['fp']:<5} "
-                f"{am['precision_pct']:5.1f}% {am['recall_pct']:5.1f}%  {row['verdict']}"
+                f"{format_metric_pct(am['precision_pct']):>6} {format_metric_pct(am['recall_pct']):>6}  {row['verdict']}"
             )
     if result.get("false_positives"):
         lines.extend(["", "Detected False Positives (FP):"])
         for fp in result["false_positives"]:
             lines.append(f"  - [{fp['scope']}] {fp['event']} ({fp['rule_id']}, {fp['risk_score']}/100): {fp['reason']}")
     if result.get("false_negatives"):
-        lines.extend(["", "Missed / Out-of-Scope Events (FN):"])
+        lines.extend(["", "Missed Expected Alerts or Holds (FN):"])
         for fn in result["false_negatives"]:
             lines.append(f"  - [{fn['expected']}] {fn['event']} ({fn['tool']}): {fn['detail']}")
+    if result.get("out_of_scope_events"):
+        lines.extend(["", "Out-of-Scope Events (Excluded):"])
+        for event in result["out_of_scope_events"]:
+            lines.append(f"  - {event['event']} ({event['tool']}): {event['detail']}")
     return "\n".join(lines)
